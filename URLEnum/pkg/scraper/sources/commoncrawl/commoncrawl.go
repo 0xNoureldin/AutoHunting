@@ -10,10 +10,11 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-    "strconv"
+
 	"github.com/corpix/uarand"
 )
 
@@ -22,14 +23,9 @@ type Source struct {
 }
 
 func (s *Source) Name() string { return "commoncrawl" }
+func (s *Source) RequireAPIKey() bool { return true }
 
-// Common Crawl does not require an API key for CDX.
-func (s *Source) RequireAPIKey() bool { return false }
-
-// Optional constructor (keep if your sources registry expects it)
-func New(apiKeys []string) *Source {
-	return &Source{apiKeys: apiKeys}
-}
+func New(apiKeys []string) *Source { return &Source{apiKeys: apiKeys} }
 
 func (s *Source) Search(ctx context.Context, query string, client *http.Client) ([]string, error) {
 	query = strings.TrimSpace(query)
@@ -43,15 +39,10 @@ func (s *Source) Search(ctx context.Context, query string, client *http.Client) 
 		ctx = context.Background()
 	}
 
-	api, err := latestCDXAPI(ctx, client)
-	if err != nil {
-		return nil, err
-	}
+	// NOTE: hardcoded to avoid collinfo dependency in restricted environments.
+	// Keep this updated periodically.
+	api := "https://index.commoncrawl.org/CC-MAIN-2026-04-index"
 
-	// Try both patterns:
-	// 1) subdomains: *.example.com/*
-	// 2) apex:       example.com/*
-	// Many targets won't exist in CC; 404 should be treated as "no data".
 	patterns := []string{
 		"*." + query + "/*",
 		query + "/*",
@@ -63,14 +54,11 @@ func (s *Source) Search(ctx context.Context, query string, client *http.Client) 
 	for _, pat := range patterns {
 		urls, err := cdxQueryWithRetry(ctx, client, api, pat)
 		if err != nil {
-			// If it's a hard error, bubble it up.
-			// But allow partial results from the other pattern if we already got some.
 			if len(out) > 0 && isSoftErr(err) {
 				continue
 			}
 			return out, err
 		}
-
 		for _, u := range urls {
 			u = strings.TrimSpace(u)
 			if u == "" {
@@ -83,7 +71,6 @@ func (s *Source) Search(ctx context.Context, query string, client *http.Client) 
 			out = append(out, u)
 		}
 	}
-
 	return out, nil
 }
 
@@ -91,9 +78,9 @@ func (s *Source) Search(ctx context.Context, query string, client *http.Client) 
 
 func cdxQueryWithRetry(ctx context.Context, client *http.Client, apiBase string, urlPattern string) ([]string, error) {
 	const (
-		maxRetries = 6
+		maxRetries = 2
 		baseDelay  = 500 * time.Millisecond
-		maxDelay   = 20 * time.Second
+		maxDelay   = 10 * time.Second
 	)
 
 	var lastErr error
@@ -137,7 +124,7 @@ func cdxQueryOnce(ctx context.Context, client *http.Client, apiBase string, urlP
 	qv.Set("fl", "url")
 	qv.Set("collapse", "urlkey")
 
-	req, err := http.NewRequestWithContext(ctx, "GET", apiBase+"?"+qv.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiBase+"?"+qv.Encode(), nil)
 	if err != nil {
 		return nil, false, err
 	}
@@ -145,7 +132,6 @@ func cdxQueryOnce(ctx context.Context, client *http.Client, apiBase string, urlP
 
 	resp, err := client.Do(req)
 	if err != nil {
-		// network errors are retryable
 		if isRetryableNetErr(err) {
 			return nil, true, err
 		}
@@ -153,7 +139,7 @@ func cdxQueryOnce(ctx context.Context, client *http.Client, apiBase string, urlP
 	}
 	defer resp.Body.Close()
 
-	// 404 is common: "no records" (treat as empty, not error)
+	// 404 is common: treat as empty (no data)
 	if resp.StatusCode == http.StatusNotFound {
 		return []string{}, false, nil
 	}
@@ -174,7 +160,6 @@ func cdxQueryOnce(ctx context.Context, client *http.Client, apiBase string, urlP
 		return nil, false, fmt.Errorf("commoncrawl non-2xx status %d", resp.StatusCode)
 	}
 
-	// Read a small prefix to detect format, then parse accordingly
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, true, fmt.Errorf("read body: %w", err)
@@ -185,12 +170,10 @@ func cdxQueryOnce(ctx context.Context, client *http.Client, apiBase string, urlP
 		return []string{}, false, nil
 	}
 
-	// If it starts with '[' assume JSON array (some endpoints/params)
+	// JSON array vs JSON lines
 	if body[0] == '[' {
 		return parseJSONArray(body)
 	}
-
-	// Otherwise assume JSON lines
 	return parseJSONLines(body)
 }
 
@@ -210,7 +193,6 @@ func parseJSONLines(b []byte) ([]string, bool, error) {
 		}
 		var r row
 		if err := json.Unmarshal(line, &r); err != nil {
-			// If parsing fails, it could be a format mismatch; treat as retryable
 			return nil, true, fmt.Errorf("parse json line: %w", err)
 		}
 		u := strings.TrimSpace(r.URL)
@@ -225,13 +207,11 @@ func parseJSONLines(b []byte) ([]string, bool, error) {
 }
 
 func parseJSONArray(b []byte) ([]string, bool, error) {
-	// Sometimes array includes header-like objects; we only need url fields.
 	type row struct {
 		URL string `json:"url"`
 	}
 	var rows []row
 	if err := json.Unmarshal(b, &rows); err != nil {
-		// could be a different schema; retryable
 		return nil, true, fmt.Errorf("parse json array: %w", err)
 	}
 	out := make([]string, 0, len(rows))
@@ -242,73 +222,6 @@ func parseJSONArray(b []byte) ([]string, bool, error) {
 		}
 	}
 	return out, false, nil
-}
-
-// -------------------- CDX API discovery (cache success only) --------------------
-
-type ccCollection struct {
-	CDXAPI string `json:"cdx-api"`
-}
-
-var (
-	ccMu     sync.Mutex
-	ccCached string
-)
-
-func latestCDXAPI(ctx context.Context, client *http.Client) (string, error) {
-	ccMu.Lock()
-	cached := ccCached
-	ccMu.Unlock()
-	if cached != "" {
-		return cached, nil
-	}
-
-	api, err := fetchLatestCDXAPI(ctx, client)
-	if err != nil {
-		return "", err
-	}
-
-	ccMu.Lock()
-	ccCached = api
-	ccMu.Unlock()
-
-	return api, nil
-}
-
-func fetchLatestCDXAPI(ctx context.Context, client *http.Client) (string, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if client == nil {
-		return "", fmt.Errorf("nil http client")
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://index.commoncrawl.org/collinfo.json", nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("User-Agent", uarand.GetRandom())
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	// Retryable statuses should be handled by caller; here keep it simple.
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("commoncrawl collinfo status %d", resp.StatusCode)
-	}
-
-	var collections []ccCollection
-	if err := json.NewDecoder(resp.Body).Decode(&collections); err != nil {
-		return "", fmt.Errorf("parse collinfo: %w", err)
-	}
-	if len(collections) == 0 || strings.TrimSpace(collections[0].CDXAPI) == "" {
-		return "", fmt.Errorf("no collections returned")
-	}
-
-	return collections[0].CDXAPI, nil
 }
 
 // -------------------- helpers --------------------
@@ -326,10 +239,10 @@ func isRetryableNetErr(err error) bool {
 		strings.Contains(s, "temporary") ||
 		strings.Contains(s, "dial tcp") ||
 		strings.Contains(s, "context deadline exceeded") ||
-		strings.Contains(s, "no such host")
+		strings.Contains(s, "no such host") ||
+		strings.Contains(s, "eof")
 }
 
-// isSoftErr is used to allow partial results when one pattern fails
 func isSoftErr(err error) bool {
 	if err == nil {
 		return true
@@ -340,7 +253,8 @@ func isSoftErr(err error) bool {
 		strings.Contains(s, "dial tcp") ||
 		strings.Contains(s, "connection refused") ||
 		strings.Contains(s, "503") ||
-		strings.Contains(s, "429")
+		strings.Contains(s, "429") ||
+		strings.Contains(s, "eof")
 }
 
 func sleepBackoff(ctx context.Context, attempt int, base, max time.Duration) error {
@@ -348,7 +262,6 @@ func sleepBackoff(ctx context.Context, attempt int, base, max time.Duration) err
 	if d > max {
 		d = max
 	}
-	// jitter: 0.5x .. 1.5x
 	j := time.Duration(rand.Int63n(int64(d)))
 	sleep := (d / 2) + j
 	return sleepExact(ctx, sleep)
@@ -373,11 +286,9 @@ func parseRetryAfter(v string) (time.Duration, bool) {
 	if v == "" {
 		return 0, false
 	}
-	// seconds
 	if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
 		return time.Duration(secs) * time.Second, true
 	}
-	// HTTP date
 	if t, err := http.ParseTime(v); err == nil {
 		d := time.Until(t)
 		if d < 0 {
@@ -387,3 +298,13 @@ func parseRetryAfter(v string) (time.Duration, bool) {
 	}
 	return 0, false
 }
+
+// NOTE: kept for compatibility; no longer used when hardcoding index.
+type ccCollection struct {
+	CDXAPI string `json:"cdx-api"`
+}
+
+var (
+	ccMu     sync.Mutex
+	ccCached string
+)
