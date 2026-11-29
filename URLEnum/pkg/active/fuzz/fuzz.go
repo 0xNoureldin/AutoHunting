@@ -8,6 +8,7 @@ package fuzz
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -51,11 +52,20 @@ type baselineRange struct {
 	contentType          string // "" means "varied across samples, don't compare"
 }
 
+// lengthTolerance absorbs small per-request variance in an otherwise
+// identical "not found" page (timestamps, request IDs, CSRF tokens).
+const lengthTolerance = 16
+
+// maxBodyBytes caps how much of each response is read. Fingerprinting only
+// needs the length; reading an unbounded body (a large file or a streaming
+// endpoint) per wordlist entry wastes memory and the per-seed time budget.
+const maxBodyBytes = 2 << 20
+
 func (r baselineRange) inRange(fp fingerprint) bool {
 	if fp.StatusCode < r.statusMin || fp.StatusCode > r.statusMax {
 		return false
 	}
-	if fp.ContentLength < r.lengthMin || fp.ContentLength > r.lengthMax {
+	if fp.ContentLength < r.lengthMin-lengthTolerance || fp.ContentLength > r.lengthMax+lengthTolerance {
 		return false
 	}
 	if r.contentType != "" && trimContentType(fp.ContentType) != r.contentType {
@@ -78,8 +88,19 @@ func Enumerate(ctx context.Context, seed string, wordlist []string, opts Options
 	}
 
 	client := &http.Client{
-		Timeout:   opts.Timeout,
-		Transport: &http.Transport{MaxIdleConnsPerHost: opts.Concurrency},
+		Timeout: opts.Timeout,
+		Transport: &http.Transport{
+			MaxIdleConnsPerHost: opts.Concurrency,
+			// Self-signed/mismatched certs (common on exactly the staging and
+			// internal hosts worth fuzzing) used to fail the baseline request
+			// and skip the whole seed.
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+		// Don't follow redirects: the redirect itself is the signal (the
+		// classic "/admin -> 301 /admin/" for a real directory). Following
+		// it lands every redirecting path on the same login/home page and
+		// fingerprints the destination instead of the path being tested.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 
 	baseline, err := captureBaseline(ctx, client, base, opts.Method)
@@ -124,7 +145,7 @@ func Enumerate(ctx context.Context, seed string, wordlist []string, opts Options
 					continue
 				}
 
-				fp, err := probe(ctx, client, target, opts.Method)
+				fp, err := probe(ctx, client, target, opts.Method, "/"+strings.TrimPrefix(path, "/"))
 				if err != nil {
 					mu.Lock()
 					tried++
@@ -170,7 +191,8 @@ func captureBaseline(ctx context.Context, client *http.Client, base, method stri
 		if err != nil {
 			return baselineRange{}, err
 		}
-		fp, err := probe(ctx, client, base+"/__nonexistent_"+token+"__", method)
+		p := "/__nonexistent_" + token + "__"
+		fp, err := probe(ctx, client, base+p, method, p)
 		if err != nil {
 			return baselineRange{}, err
 		}
@@ -202,7 +224,13 @@ func captureBaseline(ctx context.Context, client *http.Client, base, method stri
 	return r, nil
 }
 
-func probe(ctx context.Context, client *http.Client, target, method string) (fingerprint, error) {
+// probe requests target and fingerprints the response. reflected is the
+// requested path: many "not found" pages echo it back ("The requested URL
+// /admin was not found"), so its occurrences are subtracted from the body
+// length. Without that, every wordlist entry shorter or longer than the
+// baseline's random 32-char probe path looked like a distinct page and was
+// reported as a hit.
+func probe(ctx context.Context, client *http.Client, target, method, reflected string) (fingerprint, error) {
 	req, err := http.NewRequestWithContext(ctx, method, target, nil)
 	if err != nil {
 		return fingerprint{}, err
@@ -213,10 +241,10 @@ func probe(ctx context.Context, client *http.Client, target, method string) (fin
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
-	length := resp.ContentLength
-	if length < 0 {
-		length = int64(len(body))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+	length := int64(len(body))
+	if len(reflected) >= 3 {
+		length -= int64(strings.Count(string(body), reflected) * len(reflected))
 	}
 	return fingerprint{
 		StatusCode:    resp.StatusCode,

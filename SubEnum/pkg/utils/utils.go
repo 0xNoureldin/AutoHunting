@@ -72,40 +72,46 @@ func NewSubdomainExtractor(domain string) (*RegexSubdomainExtractor, error) {
 	return &RegexSubdomainExtractor{extractor: extractor}, nil
 }
 
-// Extract finds all subdomains matching the domain pattern in the given text
+// Extract finds all subdomains matching the domain pattern in the given text.
+//
+// The extractor pattern has no capture group, so the match itself lives in
+// element 0 of each FindAllString result. (This used to call
+// FindAllStringSubmatch and only accept len(match) > 1 -- which can never be
+// true without a capture group -- so every source built on this extractor
+// silently returned zero results.)
 func (r *RegexSubdomainExtractor) Extract(text string) []string {
 	var results []string
 	seen := make(map[string]bool)
 
-	matches := r.extractor.FindAllStringSubmatch(text, -1)
-	for _, match := range matches {
-		if len(match) > 1 {
-			subdomain := strings.ToLower(strings.TrimSpace(match[1]))
+	for _, match := range r.extractor.FindAllString(text, -1) {
+		subdomain := strings.ToLower(strings.TrimSpace(match))
 
-			// Clean up common HTML entities
-			subdomain = strings.ReplaceAll(subdomain, "&#39;", "'")
-			subdomain = strings.ReplaceAll(subdomain, "&quot;", "\"")
-			subdomain = strings.ReplaceAll(subdomain, "&amp;", "&")
+		// Clean up common HTML entities
+		subdomain = strings.ReplaceAll(subdomain, "&#39;", "'")
+		subdomain = strings.ReplaceAll(subdomain, "&quot;", "\"")
+		subdomain = strings.ReplaceAll(subdomain, "&amp;", "&")
 
-			// Remove HTML tags
-			subdomain = regexp.MustCompile(`<[^>]+>`).ReplaceAllString(subdomain, "")
+		// Remove HTML tags
+		subdomain = htmlTagRe.ReplaceAllString(subdomain, "")
 
-			// Trim punctuation and whitespace
-			subdomain = strings.Trim(subdomain, ".,;:!?\"'()[]{}<> \t\n\r")
+		// Trim punctuation and whitespace, then any wildcard/leading-dot prefix
+		subdomain = strings.Trim(subdomain, ".,;:!?\"'()[]{}<> \t\n\r")
+		subdomain = strings.TrimLeft(subdomain, "*.")
 
-			// Remove trailing dots
-			subdomain = strings.TrimSuffix(subdomain, ".")
-
-			// Validate and deduplicate
-			if isValidSubdomain(subdomain) && !seen[subdomain] {
-				seen[subdomain] = true
-				results = append(results, subdomain)
-			}
+		// Validate and deduplicate
+		if isValidSubdomain(subdomain) && !seen[subdomain] {
+			seen[subdomain] = true
+			results = append(results, subdomain)
 		}
 	}
 
 	return results
 }
+
+var (
+	htmlTagRe = regexp.MustCompile(`<[^>]+>`)
+	labelRe   = regexp.MustCompile(`^[a-zA-Z0-9\*_]([a-zA-Z0-9\*_\-]*[a-zA-Z0-9\*_])?$`)
+)
 
 // isValidSubdomain validates that a string is a proper subdomain format
 func isValidSubdomain(domain string) bool {
@@ -130,9 +136,51 @@ func isValidSubdomain(domain string) bool {
 			return false
 		}
 		// Each part must be alphanumeric, asterisk, underscore, or hyphen, but not start/end with hyphen
-		if !regexp.MustCompile(`^[a-zA-Z0-9\*_]([a-zA-Z0-9\*_\-]*[a-zA-Z0-9\*_])?$`).MatchString(part) {
+		if !labelRe.MatchString(part) {
 			return false
 		}
 	}
 	return true
+}
+
+// NormalizeHost turns whatever a passive source handed back into a bare,
+// lowercase hostname: it strips a URL scheme, any path/query, a :port
+// suffix, a "*." wildcard prefix (a certificate for "*.api.example.com"
+// still proves api.example.com exists, so dropping the whole entry loses a
+// real subdomain), and leading/trailing dots. It returns "" for anything
+// that isn't a syntactically valid hostname afterwards.
+func NormalizeHost(raw string) string {
+	h := strings.ToLower(strings.TrimSpace(raw))
+	if i := strings.Index(h, "://"); i >= 0 {
+		h = h[i+3:]
+	}
+	if i := strings.IndexAny(h, "/?#"); i >= 0 {
+		h = h[:i]
+	}
+	if i := strings.LastIndex(h, "@"); i >= 0 {
+		h = h[i+1:]
+	}
+	if i := strings.LastIndex(h, ":"); i >= 0 {
+		h = h[:i]
+	}
+	h = strings.TrimLeft(h, "*.")
+	h = strings.TrimRight(h, ".")
+	if !isValidSubdomain(h) || strings.Contains(h, "*") {
+		return ""
+	}
+	return h
+}
+
+// InScope reports whether host is root itself or a subdomain of it. Both are
+// expected to already be normalized (see NormalizeHost). Without this check,
+// sources that answer with loosely related hosts (reverse-IP lookups, shared
+// certificates, full-text search hits) leak out-of-scope assets into every
+// downstream stage -- which in a bug bounty context means actively scanning
+// hosts you're not authorized to touch.
+func InScope(host, root string) bool {
+	root = strings.TrimRight(strings.ToLower(strings.TrimSpace(root)), ".")
+	if host == "" || root == "" {
+		return false
+	}
+	return host == root || strings.HasSuffix(host, "."+root)
 }

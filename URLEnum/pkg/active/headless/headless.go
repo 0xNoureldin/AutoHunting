@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -17,6 +16,7 @@ import (
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/chromedp"
 	"github.com/cyinnove/logify"
+	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/utils"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -132,6 +132,9 @@ func newBrowserContext(ctx context.Context, chromePath string, opts Options) (co
 		chromedp.Flag("no-sandbox", opts.NoSandbox),
 		chromedp.Flag("disable-gpu", opts.DisableGPU),
 		chromedp.Flag("disable-dev-shm-usage", opts.DisableDevShm),
+		// Self-signed/mismatched certs are common on staging and internal
+		// hosts; without this Chrome shows an interstitial and loads nothing.
+		chromedp.Flag("ignore-certificate-errors", true),
 	)
 	if len(opts.ExtraAllocator) > 0 {
 		allocOpts = append(allocOpts, opts.ExtraAllocator...)
@@ -263,22 +266,11 @@ func normalizeCapturedURL(raw string) string {
 	return u.String()
 }
 
+// isInformational defers to the shared URL filter so crawl, headless and
+// passive results are all judged the same way (static assets dropped,
+// everything else -- including backups, configs and source maps -- kept).
 func isInformational(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return false
-	}
-	ext := strings.ToLower(path.Ext(u.Path))
-	switch ext {
-	case "", ".js", ".html", ".htm",
-		".php", ".phtml", ".php3", ".php4", ".php5", ".phps",
-		".asp", ".aspx", ".ashx", ".asmx",
-		".jsp", ".jspx", ".do", ".action",
-		".mjs", ".json", ".xml", ".graphql", ".wsdl", ".yaml", ".yml", ".txt":
-		return true
-	default:
-		return false
-	}
+	return utils.IsInformationalURL(raw)
 }
 
 func etldPlusOne(host string) string {

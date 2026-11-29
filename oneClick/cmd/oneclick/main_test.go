@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -227,5 +228,37 @@ func TestCountNonEmptyLines(t *testing.T) {
 	}
 	if got := countNonEmptyLines(filepath.Join(dir, "does-not-exist.txt")); got != 0 {
 		t.Errorf("countNonEmptyLines of missing file = %d, want 0", got)
+	}
+}
+
+// An installed binary is run from arbitrary folders, so the repo root must
+// still be found from a directory that has nothing to do with the clone
+// (via the compiled-in source location), and AUTOHUNTING_HOME must win.
+func TestFindRepoRootFromUnrelatedDirectory(t *testing.T) {
+	want, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("findRepoRoot from the package dir: %v", err)
+	}
+
+	orig, _ := os.Getwd()
+	defer os.Chdir(orig)
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("findRepoRoot from an unrelated directory: %v", err)
+	}
+	if got != want {
+		t.Errorf("findRepoRoot() = %q, want %q", got, want)
+	}
+
+	t.Setenv("AUTOHUNTING_HOME", t.TempDir())
+	if _, err := findRepoRoot(); err == nil {
+		t.Error("expected an error when AUTOHUNTING_HOME points at a non-checkout")
+	}
+	t.Setenv("AUTOHUNTING_HOME", want)
+	if got, err := findRepoRoot(); err != nil || got != want {
+		t.Errorf("with AUTOHUNTING_HOME set: got %q, %v", got, err)
 	}
 }

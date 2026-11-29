@@ -68,3 +68,60 @@ func TestReadInputFromFileMissingFile(t *testing.T) {
 		t.Error("expected an error reading a missing file")
 	}
 }
+
+func TestNormalizeHost(t *testing.T) {
+	cases := map[string]string{
+		"API.Example.com":                "api.example.com",
+		"*.dev.example.com":              "dev.example.com",
+		"https://shop.example.com/a?b=c": "shop.example.com",
+		"mail.example.com:8443":          "mail.example.com",
+		".cdn.example.com.":              "cdn.example.com",
+		"user@ftp.example.com":           "ftp.example.com",
+		"":                               "",
+		"not a host":                     "",
+		"error: rate limited":            "",
+		"*":                              "",
+	}
+	for in, want := range cases {
+		if got := NormalizeHost(in); got != want {
+			t.Errorf("NormalizeHost(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestInScope(t *testing.T) {
+	cases := []struct {
+		host, root string
+		want       bool
+	}{
+		{"example.com", "example.com", true},
+		{"a.b.example.com", "example.com", true},
+		{"notexample.com", "example.com", false},
+		{"example.com.evil.net", "example.com", false},
+		{"api.example.com", "Example.com.", true},
+		{"", "example.com", false},
+	}
+	for _, c := range cases {
+		if got := InScope(c.host, c.root); got != c.want {
+			t.Errorf("InScope(%q, %q) = %v, want %v", c.host, c.root, got, c.want)
+		}
+	}
+}
+
+func TestSubdomainExtractorFindsMatches(t *testing.T) {
+	ex, err := NewSubdomainExtractor("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := `<td><a href="https://api.example.com/x">api.example.com</a></td> *.dev.example.com, mail.example.com. other.net`
+	got := ex.Extract(text)
+	want := map[string]bool{"api.example.com": true, "dev.example.com": true, "mail.example.com": true}
+	if len(got) != len(want) {
+		t.Fatalf("Extract = %v, want keys of %v", got, want)
+	}
+	for _, g := range got {
+		if !want[g] {
+			t.Errorf("unexpected extraction %q (all: %v)", g, got)
+		}
+	}
+}

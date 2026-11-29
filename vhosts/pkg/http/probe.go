@@ -13,9 +13,17 @@ var DefaultPorts = []string{
 }
 
 func ProbeHTTP(ip string, timeout int) string {
+	return ProbeHTTPOn(ip, timeout, DefaultPorts)
+}
+
+// ProbeHTTPOn is ProbeHTTP over a caller-chosen port list (vhoster's -ports).
+func ProbeHTTPOn(ip string, timeout int, ports []string) string {
+	if len(ports) == 0 {
+		ports = DefaultPorts
+	}
 	client := getClient(timeout)
 
-	for _, port := range DefaultPorts {
+	for _, port := range ports {
 		switch port {
 		case "80":
 			// For port 80, try HTTP first

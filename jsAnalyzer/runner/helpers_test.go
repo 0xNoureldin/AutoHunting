@@ -1,9 +1,12 @@
 package runner
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // TestReadInputFromFileDropsTrailingEmptyLine is a regression test: a JS
@@ -55,6 +58,35 @@ func TestReadInputFromFileTrimsBlanksCommentsAndCRLF(t *testing.T) {
 	for i := range want {
 		if got[i] != want[i] {
 			t.Errorf("got[%d] = %q, want %q (full: got=%v want=%v)", i, got[i], want[i], got, want)
+		}
+	}
+}
+
+func TestGetContentRejectsErrorsAndHTML(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			w.Write([]byte(`var k="x";`))
+		case "/spa.js":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Write([]byte(`<!doctype html><html>app shell</html>`))
+		case "/mislabeled.js":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Write([]byte("  <!DOCTYPE html><html></html>"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	opts := AnalyzeOptions{Timeout: 5 * time.Second}
+	if body, err := GetContent(srv.URL+"/ok.js", opts); err != nil || body != `var k="x";` {
+		t.Fatalf("ok.js: body=%q err=%v", body, err)
+	}
+	for _, p := range []string{"/missing.js", "/spa.js", "/mislabeled.js"} {
+		if _, err := GetContent(srv.URL+p, opts); err == nil {
+			t.Errorf("GetContent(%s) succeeded, want an error", p)
 		}
 	}
 }

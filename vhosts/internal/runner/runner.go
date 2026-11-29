@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -60,6 +61,14 @@ func Run(opts *Options) error {
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
 
+	// -ports overrides the default HTTP(S) port list probed per target.
+	var probePorts []string
+	for _, p := range opts.Ports {
+		if p > 0 && p <= 65535 {
+			probePorts = append(probePorts, strconv.Itoa(p))
+		}
+	}
+
 	if !opts.skipDNSResolve {
 		// Concurrent DNS resolution
 		for _, host := range opts.Hosts {
@@ -101,7 +110,7 @@ func Run(opts *Options) error {
 				}()
 
 				// Generate valid HTTP URL for this IP
-				validURL := http.ProbeHTTP(ipAddr, opts.Timeout)
+				validURL := http.ProbeHTTPOn(ipAddr, opts.Timeout, probePorts)
 				if validURL == "" {
 					logify.Errorf("vhost: %s has no reachable HTTP(S) port, skipping", ipAddr)
 					return

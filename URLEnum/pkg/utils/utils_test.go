@@ -58,3 +58,67 @@ func TestReadInputFromFileTrimsBlanksCommentsAndCRLF(t *testing.T) {
 		}
 	}
 }
+
+func TestIsInformationalURL(t *testing.T) {
+	keep := []string{
+		"https://a.example.com/",
+		"https://a.example.com/login",
+		"https://a.example.com/app.js",
+		"https://a.example.com/app.js.map",
+		"https://a.example.com/backup.zip",
+		"https://a.example.com/db.sql",
+		"https://a.example.com/.env",
+		"https://a.example.com/web.config",
+		"https://a.example.com/cgi-bin/test.cgi",
+		"http://a.example.com/report.pdf",
+	}
+	drop := []string{
+		"https://a.example.com/logo.png",
+		"https://a.example.com/font.woff2",
+		"https://a.example.com/site.CSS",
+		"ftp://a.example.com/file.txt",
+		"/relative/path",
+		"not a url",
+	}
+	for _, u := range keep {
+		if !IsInformationalURL(u) {
+			t.Errorf("IsInformationalURL(%q) = false, want true", u)
+		}
+	}
+	for _, u := range drop {
+		if IsInformationalURL(u) {
+			t.Errorf("IsInformationalURL(%q) = true, want false", u)
+		}
+	}
+}
+
+func TestDedupKeyKeepsParamNamesIgnoresValues(t *testing.T) {
+	same := [][2]string{
+		{"https://a.example.com/item?id=1", "https://A.example.com/item?id=2"},
+		{"https://a.example.com/s?b=1&a=2", "https://a.example.com/s?a=9&b=8"},
+		{"https://a.example.com/x#frag", "https://a.example.com/x"},
+	}
+	for _, p := range same {
+		if DedupKey(p[0]) != DedupKey(p[1]) {
+			t.Errorf("DedupKey(%q) != DedupKey(%q): %q vs %q", p[0], p[1], DedupKey(p[0]), DedupKey(p[1]))
+		}
+	}
+	diff := [][2]string{
+		{"https://a.example.com/item?id=1", "https://a.example.com/item?id=1&debug=1"},
+		{"https://a.example.com/item?id=1", "https://a.example.com/item"},
+		{"http://a.example.com/x", "https://a.example.com/x"},
+	}
+	for _, p := range diff {
+		if DedupKey(p[0]) == DedupKey(p[1]) {
+			t.Errorf("DedupKey(%q) == DedupKey(%q) (%q), want different", p[0], p[1], DedupKey(p[0]))
+		}
+	}
+}
+
+func TestCanonicalURLKeepsQuery(t *testing.T) {
+	got := CanonicalURL("HTTPS://A.Example.com/p?x=1&y=2#top")
+	want := "https://a.example.com/p?x=1&y=2"
+	if got != want {
+		t.Errorf("CanonicalURL = %q, want %q", got, want)
+	}
+}

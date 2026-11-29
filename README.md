@@ -302,7 +302,19 @@ per-URL shape (`secret_matches` included per URL, alongside whatever else was fo
 ### oneClick (one command recon pipeline)
 Runs subdomain enumeration, URL enumeration, and JS secret scanning back to back with a
 single command — no need to juggle each tool's flags or pipe files between them by hand.
-From `oneClick/cmd/oneclick`:
+
+**Install once, run from any folder.** From the repo root:
+```bash
+go install ./oneClick/cmd/oneclick
+```
+This puts an `oneclick` binary in Go's bin directory (`$(go env GOPATH)/bin`, usually
+`~/go/bin` or `%USERPROFILE%\go\bin` -- make sure it's on your `PATH`). From then on, `cd` into
+any folder and run `oneclick -d example.com`: results land in `./example.com_<timestamp>/`
+inside that folder. The binary still runs the sub-tools from this clone (Go must stay
+installed), so keep the clone where it is -- if you move it, re-run the install or set
+`AUTOHUNTING_HOME` to its new path. After `git pull`, re-run the install to pick up changes.
+
+Without installing, the same flags work via `go run .` from `oneClick/cmd/oneclick`:
 ```bash
 go run . -d example.com                    # passive, fast (default)
 go run . -f domains.txt                    # same, for a list of domains
@@ -318,7 +330,7 @@ go run . -d example.com -live              # stream each stage's live output to 
 go run . -d example.com -fuzz-subs -vhost -live -quiet-stages  # live, but banners/summaries only
 go run . -d example.com -o results/acme -c 20 -t 120
 go run . -d example.com -active -fuzz-urls -t 30 -ut 600   # short timeout everywhere except URL enumeration
-go run . -resume oneClick/results/example.com_20260909_030405  # pick up an interrupted run
+go run . -resume ./example.com_20260909_030405  # pick up an interrupted run
 go run . -h                                # full option list
 ```
 
@@ -333,8 +345,8 @@ terminal, rather than just appearing there the way a single in-process tool's wo
 
 **Pipeline steps -- what actually happens, in order:**
 
-1. **Setup.** Parse flags, create the output directory (`oneClick/results/<target>_<timestamp>/`
-   unless `-o` is given), and write the seed domain(s) from `-d`/`-f` to `input_domains.txt`.
+1. **Setup.** Parse flags, create the output directory (`./<target>_<timestamp>/` in the folder
+   you ran it from, unless `-o` is given), and write the seed domain(s) from `-d`/`-f` to `input_domains.txt`.
    A fresh `oneclick.state.json` checkpoint is saved immediately, before any stage has run, so
    even a run interrupted right here can still be resumed with `-resume`.
 2. **Wordlist prep** -- only when `-fuzz-subs`, `-fuzz-urls`, or `-vhost` is set. Downloads and
@@ -370,8 +382,30 @@ terminal, rather than just appearing there the way a single in-process tool's wo
 8. **Stage 3/3 -- JS secret scanning.** Filters `urls.txt` down to `.js` files (`js_urls.txt`);
    if any were found, runs `jsAnalyzer` against them to extract secrets, written grouped by
    secret (not by URL) to `secrets.json`.
-9. **Summary.** Writes `SUMMARY.txt` -- counts and file paths for everything above -- and
+9. **Categorize.** Scans the final `subdomains.txt` and `urls.txt` for names that point at
+   high-value targets and writes two quick-triage lists (hosts first, then URLs):
+   - `admin.txt` -- admin interfaces: `admin`/`administrator` anywhere in a word (also
+     catching `wp-admin`, `phpmyadmin`, `sysadmin`, `adminer`...), plus `cpanel`, `whm`,
+     `plesk`, `webmin`, `panel`, `dashboard`, `console`, `manage`/`manager`, `backoffice`,
+     `backend`, `staff`...
+   - `dev.txt` -- non-production environments: `dev`, `test`, `qa`, `uat`, `stage`/`staging`,
+     `stg`, `preprod`, `sandbox`, `demo`, `beta`, `alpha`, `debug`, `preview`, `canary`,
+     `int`, `lab`... including variants like `dev2`, `api-dev`, `apidev`, `devapi`, `testapp`.
+   - `api.txt` -- APIs: `api`/`apis` (also `api2`, `apidocs`, `devapi`, `restapi`), `graphql`,
+     `swagger`, `openapi`, `rest`, `rpc`/`grpc`, `soap`/`wsdl`, `gateway`, and version path
+     segments like `/v1/` or `/v2/`.
+
+   Matching is per word (split on `.`, `-`, `_`, `/`...), not a raw substring, so `latest`,
+   `contest`, `device` or `testimonials` don't match. Hostnames are matched on their subdomain
+   part only (a target named `devcorp.com` doesn't flag every host), and URLs on their host,
+   path and query-parameter *names*. A target can appear in more than one file (`dev-api.example.com`
+   is in both `dev.txt` and `api.txt`). All three files are always regenerated, including on resume.
+10. **Summary.** Writes `SUMMARY.txt` -- counts and file paths for everything above -- and
    prints it to the terminal.
+
+Every host merged into `subdomains.txt` -- from SubEnum, vhost discovery, the 403 probe or the
+port scan -- must be one of the input targets or a subdomain of one; anything else a passive
+source returns is dropped, so the active stages never touch out-of-scope hosts.
 
 Every stage marks itself done in `oneclick.state.json` the moment it finishes, which is what
 makes `-resume <output-dir>` work after an interruption (Ctrl+C, a crash, a closed terminal):
@@ -383,9 +417,9 @@ Results (subdomains, vhost-discovered subdomains on their own when `-vhost` is u
 (`vhost_subdomains.txt`), every subdomain that returns 403 Forbidden from any source --
 passive, brute-force, or vhost discovery (`403.txt`, always checked, also merged back into
 `subdomains.txt`) -- URLs, the filtered list of JS files, `secrets.json`, every notable open
-port (`ports.txt`, also merged back into `subdomains.txt`) when `-port-scan` is used, a
-`SUMMARY.txt`, and a combined log) are written to
-`oneClick/results/<target>_<timestamp>/` unless `-o` is given. Active mode is off by default
+port (`ports.txt`, also merged back into `subdomains.txt`) when `-port-scan` is used,
+`admin.txt`, `dev.txt` and `api.txt`, a `SUMMARY.txt`, and a combined log) are written to
+`./<target>_<timestamp>/` inside the folder you ran oneclick from, unless `-o` is given. Active mode is off by default
 since it can take from several minutes up to an hour (see the URLEnum notes above); pass
 `-active` when you want deeper coverage.
 

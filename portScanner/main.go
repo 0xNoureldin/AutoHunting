@@ -14,17 +14,30 @@ import (
 	"time"
 )
 
+// Top100Ports is a curated list of the 100 ports most likely to matter in
+// external recon: remote access, databases, caches, message brokers,
+// container/orchestration APIs, admin consoles and common alternate web
+// ports. It replaces a list that was 38 real ports padded out with 62
+// consecutive Windows RPC ephemeral ports (49152-49199), which are almost
+// never reachable or interesting on an internet-facing host.
 var Top100Ports = []int{
-	80, 443, 22, 21, 25, 53, 110, 139, 445, 143,
-	3306, 3389, 5900, 8080, 8443, 1433, 6379, 1521, 5432, 9200,
-	27017, 5000, 8000, 9000, 23, 389, 636, 2049, 111, 995,
-	993, 587, 1025, 1026, 1027, 1028, 1029, 10443,
-	49152, 49153, 49154, 49155, 49156, 49157, 49158, 49159,
-	49160, 49161, 49162, 49163, 49164, 49165, 49166, 49167,
-	49168, 49169, 49170, 49171, 49172, 49173, 49174, 49175,
-	49176, 49177, 49178, 49179, 49180, 49181, 49182, 49183,
-	49184, 49185, 49186, 49187, 49188, 49189, 49190, 49191,
-	49192, 49193, 49194, 49195, 49196, 49197, 49198, 49199,
+	// remote access / file transfer / mail / directory
+	21, 22, 23, 25, 53, 110, 111, 135, 139, 143, 389, 445, 465, 587, 593,
+	636, 873, 993, 995, 1080, 1723, 2049, 3389, 5900, 5985, 5986, 6000,
+	// web (standard and alternate)
+	80, 81, 443, 3000, 3001, 3128, 4443, 5000, 5001, 7443, 8000, 8001, 8008,
+	8080, 8081, 8082, 8083, 8088, 8089, 8090, 8181, 8443, 8880, 8888, 9000,
+	9001, 9090, 9443, 9999, 10000,
+	// hosting control panels (cPanel/WHM/webmail)
+	2082, 2083, 2086, 2087, 2095, 2096,
+	// databases / caches / search
+	1433, 1521, 3306, 5432, 5984, 6379, 7474, 9042, 9200, 9300, 11211, 27017,
+	// brokers / streaming / coordination
+	1883, 2181, 4369, 5672, 9092, 15672,
+	// container, orchestration and service-discovery APIs
+	2375, 2376, 2379, 2380, 6443, 8500, 10250,
+	// app servers / admin consoles / monitoring
+	1099, 4848, 5044, 5601, 7001, 7002, 7077, 8009, 8086, 8161, 8834, 50070,
 }
 
 func scanPort(connType, host string, port int, timeout time.Duration) bool {
@@ -103,18 +116,47 @@ func readHostsFromFile(path string) ([]string, error) {
 	defer f.Close()
 
 	var hosts []string
+	seen := make(map[string]struct{})
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		line := normalizeHost(sc.Text())
+		if line == "" {
 			continue
 		}
+		if _, ok := seen[line]; ok {
+			continue
+		}
+		seen[line] = struct{}{}
 		hosts = append(hosts, line)
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
 	}
 	return hosts, nil
+}
+
+// normalizeHost reduces an input line to a bare host: comments and blanks
+// become "", and a "host:port" entry (oneClick merges notable open ports
+// back into its subdomain list in that form) becomes "host" -- dialing
+// "host:8081" as a hostname would build the invalid address
+// "[host:8081]:22" for every port and silently find nothing.
+func normalizeHost(line string) string {
+	line = strings.TrimSpace(line)
+	if line == "" || strings.HasPrefix(line, "#") {
+		return ""
+	}
+	if i := strings.Index(line, "://"); i >= 0 {
+		line = line[i+3:]
+	}
+	if i := strings.IndexAny(line, "/?#"); i >= 0 {
+		line = line[:i]
+	}
+	if h, p, err := net.SplitHostPort(line); err == nil {
+		if _, perr := strconv.Atoi(p); perr == nil {
+			return strings.ToLower(h)
+		}
+	}
+	return strings.ToLower(strings.Trim(line, "[]"))
 }
 
 func main() {
@@ -158,7 +200,7 @@ func main() {
 		if strings.TrimSpace(*host) == "" {
 			log.Fatal("Host is required (use -host or -host-file)")
 		}
-		hosts = []string{strings.TrimSpace(*host)}
+		hosts = []string{normalizeHost(*host)}
 	}
 
 	if len(hosts) == 0 {
@@ -193,13 +235,18 @@ func main() {
 	hostSem := make(chan struct{}, *hostThreads)
 	var hostsWg sync.WaitGroup
 
+	// Semaphores are acquired BEFORE spawning each goroutine. Spawning first
+	// and acquiring inside meant -all-ports parked 65535 goroutines per
+	// active host (x host-threads) all at once -- hundreds of thousands of
+	// goroutines and gigabytes of stack for a scan whose real parallelism
+	// is only host-threads x threads.
 	for _, h := range hosts {
 		h := h
+		hostSem <- struct{}{}
 		hostsWg.Add(1)
 
 		go func() {
 			defer hostsWg.Done()
-			hostSem <- struct{}{}
 			defer func() { <-hostSem }()
 
 			// port concurrency control (per host)
@@ -208,11 +255,11 @@ func main() {
 
 			for _, port := range portsToScan {
 				port := port
+				portSem <- struct{}{}
 				portsWg.Add(1)
 
 				go func() {
 					defer portsWg.Done()
-					portSem <- struct{}{}
 					defer func() { <-portSem }()
 
 					if scanPort(connType, h, port, time.Duration(*timeout)*time.Second) {

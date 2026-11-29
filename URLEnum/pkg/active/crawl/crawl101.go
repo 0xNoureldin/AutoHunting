@@ -1,7 +1,9 @@
 package crawl
 
 import (
-	"context" 
+	"context"
+	"crypto/tls"
+	"net/http"
 	"errors"
 	"fmt"
 	"net/url"
@@ -117,6 +119,13 @@ func Enumerate(ctx context.Context, start string, includeSubDomains bool, opts *
 
 	c.UserAgent = uarand.GetRandom()
 	c.SetRequestTimeout(o.Timeout)
+	// Staging/internal hosts -- the most interesting ones -- very often
+	// serve self-signed or mismatched certificates. Verifying them made the
+	// crawl fail on the very first request and return nothing.
+	c.WithTransport(&http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		Proxy:           http.ProxyFromEnvironment,
+	})
 
 	_ = c.Limit(&colly.LimitRule{
 		DomainGlob:  "*",

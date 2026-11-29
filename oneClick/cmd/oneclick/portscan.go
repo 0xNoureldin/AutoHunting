@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -90,6 +91,11 @@ func runPortScan(repoRoot, subsPath, portsPath, portsSpec string, allPorts bool,
 		return rc, 0, 0
 	}
 
+	lines, tarpits := dropTarpitHosts(lines)
+	for _, h := range tarpits {
+		warn("Ignoring %s: %d+ ports reported open -- almost certainly a firewall/tarpit accepting every connection, not real services", h, tarpitOpenPortThreshold)
+	}
+
 	total, notable := filterNotablePorts(lines)
 	if err := writeLines(portsPath, notable); err != nil {
 		warn("Could not write %s: %v", portsPath, err)
@@ -101,6 +107,51 @@ func runPortScan(repoRoot, subsPath, portsPath, portsSpec string, allPorts bool,
 		}
 	}
 	return rc, total, len(notable)
+}
+
+// tarpitOpenPortThreshold is how many open ports on a single host make its
+// results untrustworthy. Some firewalls, IDS tarpits and load balancers
+// complete the TCP handshake on every port, so a connect scan reports all
+// of them "open"; left in, each one becomes a fake host:port entry that URL
+// enumeration then crawls and fuzzes. Real internet-facing hosts very
+// rarely expose this many services.
+const tarpitOpenPortThreshold = 30
+
+// dropTarpitHosts removes every result line belonging to a host with at
+// least tarpitOpenPortThreshold open ports, returning the remaining lines
+// and the hosts that were dropped.
+func dropTarpitHosts(lines []string) (kept []string, dropped []string) {
+	perHost := map[string]int{}
+	hostOf := func(l string) string {
+		if i := strings.LastIndex(l, ":"); i >= 0 {
+			return l[:i]
+		}
+		return l
+	}
+	for _, l := range lines {
+		if l = strings.TrimSpace(l); l != "" {
+			perHost[hostOf(l)]++
+		}
+	}
+	bad := map[string]struct{}{}
+	for h, n := range perHost {
+		if n >= tarpitOpenPortThreshold {
+			bad[h] = struct{}{}
+			dropped = append(dropped, h)
+		}
+	}
+	sort.Strings(dropped)
+	for _, l := range lines {
+		t := strings.TrimSpace(l)
+		if t == "" {
+			continue
+		}
+		if _, isBad := bad[hostOf(t)]; isBad {
+			continue
+		}
+		kept = append(kept, t)
+	}
+	return kept, dropped
 }
 
 // filterNotablePorts counts the open host:port results in lines (as

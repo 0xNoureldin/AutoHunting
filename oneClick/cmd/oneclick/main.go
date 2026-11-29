@@ -15,7 +15,7 @@
 //	go run . -d example.com -fuzz-subs -fuzz-urls  // both
 //	go run . -d example.com -vhost                 // Host-header vhost discovery
 //	go run . -d example.com -port-scan             // TCP-connect port scan of discovered subdomains
-//	go run . -resume oneClick/results/example.com_20260909_030405 // resume an interrupted run
+//	go run . -resume ./example.com_20260909_030405 // resume an interrupted run
 package main
 
 import (
@@ -28,6 +28,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -66,15 +67,22 @@ func fail(format string, a ...any) {
 func usage() {
 	fmt.Fprintf(os.Stderr, `%soneClick%s - one command recon pipeline (subdomains -> URLs -> JS secrets)
 
+Install once (from the AutoHunting repo root), then run from any folder:
+  go install ./oneClick/cmd/oneclick
+  Results are saved in a <target>_<timestamp> folder inside the folder you run it from.
+  (If you move the clone, re-run the install or set AUTOHUNTING_HOME to its path.)
+
 Usage:
-  go run . -d <domain>       Run the pipeline against a single domain
-  go run . -f <file>         Run the pipeline against a file of domains (one per line)
-  go run . -resume <dir>     Resume a previous (e.g. interrupted) run from its output directory
+  oneclick -d <domain>       Run the pipeline against a single domain
+  oneclick -f <file>         Run the pipeline against a file of domains (one per line)
+  oneclick -resume <dir>     Resume a previous (e.g. interrupted) run from its output directory
+  (Or, without installing: "go run ." from oneClick/cmd/oneclick, same flags.)
 
 Options:
   -d, -domain <domain>      Target domain, or comma separated domains
   -f, -file <path>          File with a list of domains, one per line
-  -o, -output <dir>         Output directory (default: oneClick/results/<target>_<timestamp>)
+  -o, -output <dir>         Output directory (default: ./<target>_<timestamp> inside the
+                              folder you run oneclick from)
   -a, -active                Enable active enumeration (slower, deeper: zone transfer, crawling,
                               headless browsing). Off by default for a fast passive-only run.
   -mu, -mutations             Enable alterx permutation-based subdomain guessing (e.g. dev-api,
@@ -165,6 +173,16 @@ subdomains.txt: a 403 usually means the host exists and is worth a closer look, 
 doesn't exist, so it gets the same downstream treatment (URL enumeration, port scanning) as
 anything else discovered.
 
+Output highlights (in the output directory, alongside the full per-stage files):
+  admin.txt   Every subdomain and URL whose name suggests an admin interface (admin,
+              administrator, wp-admin, phpmyadmin, cpanel, dashboard, console, manage...).
+  dev.txt     Every subdomain and URL whose name suggests a non-production environment
+              (dev, test, qa, uat, stage/staging, preprod, sandbox, demo, beta, debug...).
+  api.txt     Every subdomain and URL whose name suggests an API (api, apidocs, devapi,
+              graphql, swagger, openapi, rest, rpc, soap/wsdl, gateway, /v1/, /v2/...).
+  Each lists matching hosts first, then matching URLs. The target domain itself is
+  ignored when matching, so a target like "devcorp.com" doesn't flag every host.
+
 Examples:
   go run . -d example.com
   go run . -f domains.txt -o results/acme
@@ -180,7 +198,7 @@ Examples:
   go run . -d example.com -port-scan -ports 1-1000,8080,8443
   go run . -d example.com -fuzz-subs -vhost -live -quiet-stages  // live progress, no per-item spam
   go run . -d example.com -o results/example -active -fs -fu -vh -ps -lv -c 50
-  go run . -resume oneClick/results/example.com_20260909_030405  // pick up an interrupted run
+  go run . -resume ./example.com_20260909_030405  // pick up an interrupted run
 `, bold, reset)
 }
 
@@ -313,6 +331,31 @@ func run() int {
 		fail("Use either -d or -f, not both")
 		return 1
 	}
+	// Every sub-tool runs with its working directory inside the repo, not
+	// the folder oneclick was launched from, so any user-supplied relative
+	// path must be resolved now -- a relative -sw/-uw wordlist used to be
+	// looked up inside SubEnum/URLEnum's own directory and silently not
+	// found. Absolute paths also keep -resume working from any folder.
+	domainFile = absPath(domainFile)
+	subsWordlistOverride = absPath(subsWordlistOverride)
+	urlsWordlistOverride = absPath(urlsWordlistOverride)
+
+	// Reject a -d with no usable domain before anything (results folder,
+	// wordlist download) is created for it.
+	if domain != "" {
+		valid := false
+		for _, d := range strings.Split(domain, ",") {
+			if normalizeRoot(d) != "" {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			fail("No valid domain in -d %q", domain)
+			return 1
+		}
+	}
+
 	if domainFile != "" {
 		info, err := os.Stat(domainFile)
 		if err != nil || info.Size() == 0 {
@@ -382,9 +425,15 @@ func run() int {
 		targetName = sanitizeName(filepath.Base(domainFile))
 	}
 
+	// Results go into the folder you ran oneclick from, so it works the
+	// same from any project/engagement directory.
 	if outputDir == "" {
-		outputDir = filepath.Join(repoRoot, "oneClick", "results",
-			fmt.Sprintf("%s_%s", targetName, time.Now().Format("20060102_150405")))
+		cwd, err := os.Getwd()
+		if err != nil {
+			fail("Could not determine the current directory: %v", err)
+			return 1
+		}
+		outputDir = filepath.Join(cwd, fmt.Sprintf("%s_%s", targetName, time.Now().Format("20060102_150405")))
 	}
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		fail("Could not create output directory: %v", err)
@@ -446,7 +495,7 @@ func run() int {
 		<-sigCh
 		fmt.Println()
 		warn("Interrupted -- progress so far is saved. Resume with:")
-		fmt.Printf("  go run . -resume %s\n", outputDir)
+		fmt.Printf("  oneclick -resume \"%s\"\n", outputDir)
 		os.Exit(130)
 	}()
 
@@ -483,6 +532,27 @@ func run() int {
 			}
 		}
 	}
+	// Normalize every target to a bare lowercase domain ("https://Example.com/"
+	// -> "example.com"). These double as the run's scope: every host any
+	// later stage merges into subdomains.txt must be one of them or a
+	// subdomain of one, so a loose passive source can't steer the active
+	// stages (port scan, 403 probe, crawling, fuzzing) onto hosts outside
+	// the program you're testing.
+	var scopeRoots []string
+	seenRoot := map[string]struct{}{}
+	for _, d := range rawDomains {
+		r := normalizeRoot(d)
+		if r == "" {
+			warn("Ignoring invalid target %q", d)
+			continue
+		}
+		if _, dup := seenRoot[r]; dup {
+			continue
+		}
+		seenRoot[r] = struct{}{}
+		scopeRoots = append(scopeRoots, r)
+	}
+	rawDomains = scopeRoots
 	if len(rawDomains) == 0 {
 		fail("No valid domains found in input")
 		return 1
@@ -571,7 +641,7 @@ func run() int {
 		// target(s) so later stages still have something to work with
 		// even if enumeration finds nothing, and drop any garbage lines a
 		// flaky source may inject.
-		if err := mergeSanitizedHosts(inputDomainsPath, subsPath); err != nil {
+		if err := mergeSanitizedHostsInScope(inputDomainsPath, subsPath, scopeRoots); err != nil {
 			fail("Could not merge subdomain results: %v", err)
 			return 1
 		}
@@ -667,7 +737,7 @@ func run() int {
 			forbiddenCount = len(combined)
 		}
 		if forbiddenCount > 0 {
-			if err := mergeSanitizedHosts(forbiddenPath, subsPath); err != nil {
+			if err := mergeSanitizedHostsInScope(forbiddenPath, subsPath, scopeRoots); err != nil {
 				warn("Could not merge 403 hosts into %s: %v", subsPath, err)
 			} else {
 				subsCount = countNonEmptyLines(subsPath)
@@ -794,6 +864,20 @@ func run() int {
 	}
 
 	// -------------------------------------------------------------------
+	// Categorize: admin.txt / dev.txt / api.txt
+	// -------------------------------------------------------------------
+	// Always regenerated from the final subdomain and URL lists (cheap, and
+	// keeps the files in sync with whatever a resumed run added).
+	step("Categorizing admin, dev/test and API targets")
+	adminPath := filepath.Join(outputDir, "admin.txt")
+	devPath := filepath.Join(outputDir, "dev.txt")
+	apiPath := filepath.Join(outputDir, "api.txt")
+	adminCount, devCount, apiCount := writeCategoryFiles(scopeRoots, subsPath, urlsPath, adminPath, devPath, apiPath)
+	ok("%d admin-looking host(s)/URL(s) -> %s", adminCount, adminPath)
+	ok("%d dev/test/staging-looking host(s)/URL(s) -> %s", devCount, devPath)
+	ok("%d API host(s)/URL(s) -> %s", apiCount, apiPath)
+
+	// -------------------------------------------------------------------
 	// Summary
 	// -------------------------------------------------------------------
 	summaryPath := filepath.Join(outputDir, "SUMMARY.txt")
@@ -815,6 +899,9 @@ func run() int {
 			"js files found:    %d   (%s)\n"+
 			"secrets output:    %s\n"+
 			"notable ports:     %d   (%s)\n"+
+			"admin targets:     %d   (%s)\n"+
+			"dev/test targets:  %d   (%s)\n"+
+			"api targets:       %d   (%s)\n"+
 			"full log:          %s\n",
 		strings.Join(rawDomains, ","),
 		modeShort,
@@ -832,6 +919,9 @@ func run() int {
 		jsCount, jsPath,
 		secretsPath,
 		portsCount, portsPath,
+		adminCount, adminPath,
+		devCount, devPath,
+		apiCount, apiPath,
 		logPath,
 	)
 	if err := os.WriteFile(summaryPath, []byte(summary), 0o644); err != nil {
@@ -879,7 +969,21 @@ func runGoTool(dir string, args []string, logFile io.Writer, live bool) int {
 // current working directory (covers `go run ./oneClick/cmd/oneclick ...`
 // invoked from anywhere inside the repo) and, failing that, from this
 // source file's own location (covers `cd oneClick/cmd/oneclick && go run .`).
+//
+// Lookup order:
+//  1. $AUTOHUNTING_HOME, if set (explicit override, e.g. after moving the clone)
+//  2. the current directory and its parents
+//  3. the executable's directory and its parents
+//  4. the directory this source file was compiled from -- which is what
+//     makes an installed binary (`go install ./oneClick/cmd/oneclick`, then
+//     `oneclick ...` from any folder) find the clone it was built from.
 func findRepoRoot() (string, error) {
+	if home := strings.TrimSpace(os.Getenv("AUTOHUNTING_HOME")); home != "" {
+		if root, ok := searchUpwardForRepoRoot(home); ok {
+			return root, nil
+		}
+		return "", fmt.Errorf("AUTOHUNTING_HOME=%s is not an AutoHunting checkout (expected SubEnum, URLEnum, jsAnalyzer, vhosts and portScanner inside it)", home)
+	}
 	if wd, err := os.Getwd(); err == nil {
 		if root, ok := searchUpwardForRepoRoot(wd); ok {
 			return root, nil
@@ -890,7 +994,24 @@ func findRepoRoot() (string, error) {
 			return root, nil
 		}
 	}
-	return "", fmt.Errorf("could not locate the AutoHunting repo root (expected SubEnum, URLEnum, jsAnalyzer, vhosts and portScanner as siblings)")
+	if _, file, _, ok := runtime.Caller(0); ok && filepath.IsAbs(file) {
+		if root, ok := searchUpwardForRepoRoot(filepath.Dir(file)); ok {
+			return root, nil
+		}
+	}
+	return "", fmt.Errorf("could not locate the AutoHunting repo root (expected SubEnum, URLEnum, jsAnalyzer, vhosts and portScanner as siblings); set AUTOHUNTING_HOME to your AutoHunting clone")
+}
+
+// absPath makes a user-supplied path absolute relative to the current
+// directory ("" stays "").
+func absPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return p
 }
 
 func searchUpwardForRepoRoot(start string) (string, bool) {
@@ -930,11 +1051,22 @@ var hostnameRe = regexp.MustCompile(
 // (dropping garbage a flaky/blocked source may have injected, such as
 // error messages), dedupes, and sorts.
 func sanitizeHostLines(lines []string) []string {
+	return sanitizeHostLinesInScope(lines, nil)
+}
+
+// sanitizeHostLinesInScope is sanitizeHostLines plus a scope filter (see
+// inScope; nil roots disables it). Lines are lowercased and stripped of a
+// "*." wildcard prefix and trailing dot first, so "API.example.com",
+// "api.example.com." and "*.api.example.com" all collapse into one entry
+// instead of being kept as duplicates or dropped as invalid.
+func sanitizeHostLinesInScope(lines []string, roots []string) []string {
 	seen := make(map[string]struct{})
 	var hosts []string
 	for _, l := range lines {
-		l = strings.TrimSpace(l)
-		if l == "" || !hostnameRe.MatchString(l) {
+		l = strings.ToLower(strings.TrimSpace(l))
+		l = strings.TrimLeft(l, "*.")
+		l = strings.TrimSuffix(l, ".")
+		if l == "" || !hostnameRe.MatchString(l) || !inScope(l, roots) {
 			continue
 		}
 		if _, ok := seen[l]; ok {
@@ -950,6 +1082,12 @@ func sanitizeHostLines(lines []string) []string {
 // mergeSanitizedHosts merges inputPath and subsPath, sanitizes the union
 // (see sanitizeHostLines), and writes the result back to subsPath.
 func mergeSanitizedHosts(inputPath, subsPath string) error {
+	return mergeSanitizedHostsInScope(inputPath, subsPath, nil)
+}
+
+// mergeSanitizedHostsInScope is mergeSanitizedHosts that also drops every
+// host outside roots (nil roots: no scope filtering).
+func mergeSanitizedHostsInScope(inputPath, subsPath string, roots []string) error {
 	touchFile(subsPath)
 	inputLines, err := readLines(inputPath)
 	if err != nil {
@@ -960,7 +1098,7 @@ func mergeSanitizedHosts(inputPath, subsPath string) error {
 		return err
 	}
 
-	hosts := sanitizeHostLines(append(inputLines, subLines...))
+	hosts := sanitizeHostLinesInScope(append(inputLines, subLines...), roots)
 	return writeLines(subsPath, hosts)
 }
 

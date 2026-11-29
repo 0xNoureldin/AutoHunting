@@ -2,7 +2,6 @@ package runner
 
 import (
 	"bufio"
-	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -18,15 +17,38 @@ import (
 	"time"
 )
 
+// maxJSBytes caps how much of a single response is read. Real bundles are
+// well under this; anything larger is almost certainly not a script worth
+// regex-scanning (and reading it unbounded risks exhausting memory).
+const maxJSBytes = 20 << 20
+
+var (
+	clientOnce   sync.Once
+	sharedClient *http.Client
+)
+
+// getClient returns one client shared by every request, so connections to
+// the same host are reused instead of a fresh TCP+TLS handshake (and a
+// leaked idle transport) per file. The timeout covers the whole exchange,
+// body read included.
 func getClient(opts AnalyzeOptions) *http.Client {
-	return &http.Client{
-		Timeout: opts.Timeout,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-	}
+	clientOnce.Do(func() {
+		sharedClient = &http.Client{
+			Timeout: opts.Timeout,
+			Transport: &http.Transport{
+				TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+				MaxIdleConnsPerHost: 4,
+			},
+		}
+	})
+	return sharedClient
 }
 
+// GetContent fetches url and returns its body, refusing responses that
+// can't be the JavaScript file asked for: non-2xx statuses, and HTML pages.
+// Archive-sourced JS URLs are frequently dead, and single-page apps answer
+// any unknown path with 200 + index.html; scanning those error/HTML pages
+// produced "secrets" that came from a generic page, not from the script.
 func GetContent(url string, opts AnalyzeOptions) (string, error) {
 	client := getClient(opts)
 	req, err := http.NewRequest("GET", url, nil)
@@ -42,30 +64,39 @@ func GetContent(url string, opts AnalyzeOptions) (string, error) {
 	}
 	defer resp.Body.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), opts.Timeout)
-	defer cancel()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return "", fmt.Errorf("unexpected status %d for %s", resp.StatusCode, url)
+	}
+	if isHTMLContentType(resp.Header.Get("Content-Type")) {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return "", fmt.Errorf("got an HTML page instead of JavaScript for %s (soft 404?)", url)
+	}
 
-	bodyChan := make(chan []byte)
-	errChan := make(chan error)
-
-	go func() {
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			errChan <- err
-			return
-		}
-		bodyChan <- body
-	}()
-
-	select {
-	case <-ctx.Done():
-		return "", fmt.Errorf("timeout while reading response from %s", url)
-	case err := <-errChan:
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxJSBytes))
+	if err != nil {
 		logify.Errorf("Error reading response body from %s: %v", url, err)
 		return "", err
-	case body := <-bodyChan:
-		return string(body), nil
 	}
+	if looksLikeHTML(body) {
+		return "", fmt.Errorf("got an HTML page instead of JavaScript for %s (soft 404?)", url)
+	}
+	return string(body), nil
+}
+
+func isHTMLContentType(ct string) bool {
+	ct = strings.ToLower(ct)
+	return strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml")
+}
+
+// looksLikeHTML catches HTML served with a missing or wrong Content-Type.
+func looksLikeHTML(body []byte) bool {
+	head := body
+	if len(head) > 512 {
+		head = head[:512]
+	}
+	t := strings.ToLower(strings.TrimSpace(string(head)))
+	return strings.HasPrefix(t, "<!doctype html") || strings.HasPrefix(t, "<html")
 }
 
 func BeatifyJS(source string, opts AnalyzeOptions) string {

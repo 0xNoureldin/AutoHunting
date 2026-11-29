@@ -3,6 +3,7 @@ package dnsprobe
 import (
 	"net"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/miekg/dns"
@@ -152,5 +153,73 @@ func TestDetectWildcardUsesASingleValidLabel(t *testing.T) {
 	labels := dns.SplitDomainName(gotName)
 	if len(labels) != 3 {
 		t.Fatalf("detectWildcard queried %q, which splits into %d labels %v -- want exactly 3 (a single random label plus test.local), matching what a real *.test.local wildcard record would require", gotName, len(labels), labels)
+	}
+}
+
+// TestRunDnsProbeStopsOnNXDOMAIN: an NXDOMAIN is a definitive answer, so the
+// remaining resolvers must not be asked the same question again (that used
+// to cost len(DefaultResolvers) round trips per dead brute-force word).
+func TestRunDnsProbeStopsOnNXDOMAIN(t *testing.T) {
+	var mu sync.Mutex
+	queries := 0
+	handler := func(w dns.ResponseWriter, r *dns.Msg) {
+		mu.Lock()
+		queries++
+		mu.Unlock()
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Rcode = dns.RcodeNameError
+		_ = w.WriteMsg(m)
+	}
+	a := startFakeDNSServer(t, handler)
+	b := startFakeDNSServer(t, handler)
+
+	orig := client.DefaultResolvers
+	client.DefaultResolvers = []string{"udp:" + a, "udp:" + b}
+	defer func() { client.DefaultResolvers = orig }()
+
+	res := runDnsProbe(2, "nope.test.local", newWildcardCache())
+	if len(res.Results) != 0 {
+		t.Fatalf("expected no results, got %v", res.Results)
+	}
+	if queries != 1 {
+		t.Fatalf("expected exactly 1 query (stop at first NXDOMAIN), got %d", queries)
+	}
+}
+
+// TestProbeSubdomainsFiltersRotatingDeepWildcard covers a wildcard one level
+// below the registrable domain (*.dev.test.local) that rotates between two
+// IPs -- previously missed entirely (only random.test.local was checked) and
+// fragile even when found (exact-hash comparison of a single sample).
+func TestProbeSubdomainsFiltersRotatingDeepWildcard(t *testing.T) {
+	var mu sync.Mutex
+	n := 0
+	pool := []net.IP{net.ParseIP("9.9.9.1"), net.ParseIP("9.9.9.2")}
+	addr := startFakeDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		q := r.Question[0]
+		switch {
+		case strings.EqualFold(q.Name, "real.dev.test.local."):
+			m.Answer = append(m.Answer, &dns.A{Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("1.2.3.4")})
+		case matchesWildcard(q.Name, "dev.test.local."):
+			mu.Lock()
+			ip := pool[n%len(pool)]
+			n++
+			mu.Unlock()
+			m.Answer = append(m.Answer, &dns.A{Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: ip})
+		default:
+			m.Rcode = dns.RcodeNameError
+		}
+		_ = w.WriteMsg(m)
+	})
+
+	orig := client.DefaultResolvers
+	client.DefaultResolvers = []string{"udp:" + addr}
+	defer func() { client.DefaultResolvers = orig }()
+
+	alive := ProbeSubdomains([]string{"real.dev.test.local", "a.dev.test.local", "b.dev.test.local", "c.dev.test.local"}, 2, 2)
+	if len(alive) != 1 || alive[0] != "real.dev.test.local" {
+		t.Fatalf("expected only real.dev.test.local, got %v", alive)
 	}
 }

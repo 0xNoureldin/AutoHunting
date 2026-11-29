@@ -70,10 +70,10 @@ func (s *Source) getSubdomainsFromHTTP(domain string, client *http.Client) ([]st
 			if sub == "" {
 				continue
 			}
-			// Filter out wildcard entries (e.g., *.domain.com)
-			if strings.HasPrefix(sub, "*.") {
-				continue
-			}
+			// A wildcard certificate (*.api.example.com) still proves its
+			// parent name exists, so keep the parent rather than dropping
+			// the entry outright.
+			sub = strings.TrimPrefix(sub, "*.")
 			// Skip if it's a duplicate
 			if !seen[sub] {
 				seen[sub] = true

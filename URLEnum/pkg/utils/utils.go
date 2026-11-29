@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -74,40 +75,46 @@ func NewSubdomainExtractor(domain string) (*RegexSubdomainExtractor, error) {
 	return &RegexSubdomainExtractor{extractor: extractor}, nil
 }
 
-// Extract finds all subdomains matching the domain pattern in the given text
+// Extract finds all subdomains matching the domain pattern in the given text.
+//
+// The extractor pattern has no capture group, so the match itself lives in
+// element 0 of each FindAllString result. (This used to call
+// FindAllStringSubmatch and only accept len(match) > 1 -- which can never be
+// true without a capture group -- so every source built on this extractor
+// silently returned zero results.)
 func (r *RegexSubdomainExtractor) Extract(text string) []string {
 	var results []string
 	seen := make(map[string]bool)
 
-	matches := r.extractor.FindAllStringSubmatch(text, -1)
-	for _, match := range matches {
-		if len(match) > 1 {
-			subdomain := strings.ToLower(strings.TrimSpace(match[1]))
+	for _, match := range r.extractor.FindAllString(text, -1) {
+		subdomain := strings.ToLower(strings.TrimSpace(match))
 
-			// Clean up common HTML entities
-			subdomain = strings.ReplaceAll(subdomain, "&#39;", "'")
-			subdomain = strings.ReplaceAll(subdomain, "&quot;", "\"")
-			subdomain = strings.ReplaceAll(subdomain, "&amp;", "&")
+		// Clean up common HTML entities
+		subdomain = strings.ReplaceAll(subdomain, "&#39;", "'")
+		subdomain = strings.ReplaceAll(subdomain, "&quot;", "\"")
+		subdomain = strings.ReplaceAll(subdomain, "&amp;", "&")
 
-			// Remove HTML tags
-			subdomain = regexp.MustCompile(`<[^>]+>`).ReplaceAllString(subdomain, "")
+		// Remove HTML tags
+		subdomain = htmlTagRe.ReplaceAllString(subdomain, "")
 
-			// Trim punctuation and whitespace
-			subdomain = strings.Trim(subdomain, ".,;:!?\"'()[]{}<> \t\n\r")
+		// Trim punctuation and whitespace, then any wildcard/leading-dot prefix
+		subdomain = strings.Trim(subdomain, ".,;:!?\"'()[]{}<> \t\n\r")
+		subdomain = strings.TrimLeft(subdomain, "*.")
 
-			// Remove trailing dots
-			subdomain = strings.TrimSuffix(subdomain, ".")
-
-			// Validate and deduplicate
-			if isValidSubdomain(subdomain) && !seen[subdomain] {
-				seen[subdomain] = true
-				results = append(results, subdomain)
-			}
+		// Validate and deduplicate
+		if isValidSubdomain(subdomain) && !seen[subdomain] {
+			seen[subdomain] = true
+			results = append(results, subdomain)
 		}
 	}
 
 	return results
 }
+
+var (
+	htmlTagRe = regexp.MustCompile(`<[^>]+>`)
+	labelRe   = regexp.MustCompile(`^[a-zA-Z0-9\*_]([a-zA-Z0-9\*_\-]*[a-zA-Z0-9\*_])?$`)
+)
 
 // isValidSubdomain validates that a string is a proper subdomain format
 func isValidSubdomain(domain string) bool {
@@ -132,7 +139,7 @@ func isValidSubdomain(domain string) bool {
 			return false
 		}
 		// Each part must be alphanumeric, asterisk, underscore, or hyphen, but not start/end with hyphen
-		if !regexp.MustCompile(`^[a-zA-Z0-9\*_]([a-zA-Z0-9\*_\-]*[a-zA-Z0-9\*_])?$`).MatchString(part) {
+		if !labelRe.MatchString(part) {
 			return false
 		}
 	}
@@ -140,35 +147,113 @@ func isValidSubdomain(domain string) bool {
 }
 
 // =========================
-// 2) Informational URL filter (add this somewhere reusable, e.g. runner/utils)
+// 2) Informational URL filter
 // =========================
 
+// noiseExtensions are static assets that carry no recon value on their own:
+// images, fonts, stylesheets and media. This is a deny-list on purpose. The
+// previous allow-list (only .php/.js/.json/... and extensionless routes)
+// silently threw away exactly the files a recon pass exists to find --
+// backups (.bak, .old, .zip, .tar.gz, .sql), configs (.env, .config, .ini,
+// .conf, .properties), logs, source maps (.js.map), documents, and any
+// server-side extension it didn't happen to list (.cgi, .pl, .cfm, .jsf...).
+var noiseExtensions = map[string]struct{}{
+	".png": {}, ".jpg": {}, ".jpeg": {}, ".gif": {}, ".bmp": {}, ".ico": {},
+	".svg": {}, ".webp": {}, ".avif": {}, ".tif": {}, ".tiff": {}, ".heic": {},
+	".woff": {}, ".woff2": {}, ".ttf": {}, ".otf": {}, ".eot": {},
+	".css": {}, ".scss": {}, ".less": {},
+	".mp3": {}, ".mp4": {}, ".m4a": {}, ".m4v": {}, ".avi": {}, ".mov": {},
+	".wmv": {}, ".flv": {}, ".webm": {}, ".wav": {}, ".ogg": {}, ".flac": {},
+}
+
+// IsInformationalURL reports whether raw is a well-formed http(s) URL that
+// isn't a static image/font/stylesheet/media asset.
 func IsInformationalURL(raw string) bool {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if err != nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
 		return false
 	}
 
 	ext := strings.ToLower(path.Ext(u.Path))
+	_, noise := noiseExtensions[ext]
+	return !noise
+}
 
-	// allow “no extension” routes (/login, /api/v1, /)
-	switch ext {
-	case "":
-		return true
-
-	// web pages / scripts
-	case ".js", ".html", ".htm",
-		".php", ".phtml", ".php3", ".php4", ".php5", ".phps",
-		".asp", ".aspx", ".ashx", ".asmx", ".axd",
-		".jsp", ".jspx", ".do", ".action",
-		".mjs",
-
-		// data / text-ish endpoints
-		".json", ".xml", ".txt", ".yaml", ".yml", ".graphql", ".wsdl":
-		return true
-
-	// everything else is not “informational”
-	default:
-		return false
+// DedupKey identifies URLs that are the "same endpoint" for recon purposes:
+// same scheme, host, path, and the same SET of query parameter names --
+// values and parameter order are ignored. So /item?id=1 and /item?id=2
+// collapse to one entry, while /item?id=1 and /item?id=1&debug=true stay
+// separate (the second exposes an extra input worth testing). Ignoring the
+// query entirely, as before, threw away every parameter -- the single most
+// useful thing a URL list hands to the next stage (XSS, SQLi, SSRF, open
+// redirect testing all start from parameters).
+func DedupKey(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
 	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+
+	p := u.EscapedPath()
+	if p == "" {
+		p = "/"
+	}
+	p = path.Clean(p)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+
+	key := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + p
+	if u.RawQuery != "" {
+		names := make([]string, 0, 4)
+		seen := make(map[string]struct{})
+		for _, pair := range strings.Split(u.RawQuery, "&") {
+			name := pair
+			if i := strings.Index(pair, "="); i >= 0 {
+				name = pair[:i]
+			}
+			if name == "" {
+				continue
+			}
+			if _, ok := seen[name]; ok {
+				continue
+			}
+			seen[name] = struct{}{}
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		if len(names) > 0 {
+			key += "?" + strings.Join(names, "&")
+		}
+	}
+	return key
+}
+
+// CanonicalURL lowercases scheme/host, drops the fragment and normalizes the
+// path, but -- unlike before -- keeps the query string intact.
+func CanonicalURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	u.Fragment = ""
+	u.RawFragment = ""
+	u.Host = strings.ToLower(u.Host)
+	u.Scheme = strings.ToLower(u.Scheme)
+	if u.Path == "" {
+		u.Path = "/"
+	}
+	return u.String()
 }

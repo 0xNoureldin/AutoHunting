@@ -102,3 +102,59 @@ func TestEnumerateEmptyWordlist(t *testing.T) {
 		t.Errorf("expected no findings for an empty wordlist, got %v", found)
 	}
 }
+
+// TestEnumerateIgnoresReflectedPathInSoft404 covers a "not found" page that
+// echoes the requested path: lengths then vary with the word's length, which
+// used to make every entry look distinct from the baseline.
+func TestEnumerateIgnoresReflectedPathInSoft404(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/real-admin-area" {
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("welcome to the admin area, here is a lot of distinct content"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte("<html>The requested URL " + r.URL.Path + " was not found on this server.</html>"))
+	}))
+	defer srv.Close()
+
+	wordlist := []string{"a1", "abc", "login", "a-very-long-wordlist-entry-that-is-much-longer-than-the-probe-token", "real-admin-area"}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	found, err := Enumerate(ctx, srv.URL, wordlist, Options{Concurrency: 4, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("Enumerate: %v", err)
+	}
+	if len(found) != 1 || found[0] != srv.URL+"/real-admin-area" {
+		t.Fatalf("found %v, want only /real-admin-area", found)
+	}
+}
+
+// TestEnumerateReportsRedirectWithoutFollowing: a real directory commonly
+// answers 301 -> "/dir/". Following the redirect would fingerprint the
+// destination; the redirect status itself is the signal.
+func TestEnumerateReportsRedirectWithoutFollowing(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/admin" {
+			http.Redirect(w, r, "/", http.StatusMovedPermanently)
+			return
+		}
+		// Every unknown path also redirects home -- but with 302, the
+		// baseline. Only /admin's 301 stands out.
+		http.Redirect(w, r, "/home", http.StatusFound)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	found, err := Enumerate(ctx, srv.URL, []string{"admin", "nothing", "zzz"}, Options{Concurrency: 2, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("Enumerate: %v", err)
+	}
+	if len(found) != 1 || found[0] != srv.URL+"/admin" {
+		t.Fatalf("found %v, want only /admin", found)
+	}
+}

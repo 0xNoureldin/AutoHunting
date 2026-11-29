@@ -1,3 +1,8 @@
 # Compiled binary that `go build ./...` can drop at the repo root from the
 # oneClick/cmd/oneclick package.
 /oneclick
+/oneclick.exe
+# On case-insensitive filesystems (Windows, macOS) "/oneclick" above also
+# matches the oneClick/ source directory, silently ignoring every new file
+# added there. Re-include the directory explicitly.
+!/oneClick/

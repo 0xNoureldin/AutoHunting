@@ -67,19 +67,44 @@ func runVhostFuzz(repoRoot string, domains []string, wordlist, subsPath, vhostSu
 	outJSON := outBase + ".json"
 	forbiddenJSON := outBase + "_403.json"
 
+	// Names already in subdomains.txt have a DNS record and are probed
+	// directly by every later stage anyway; re-testing them here only
+	// spends requests against the one server being Host-header fuzzed (and
+	// they'd come back as "discovered vhosts" that aren't DNS-less at all).
+	known := map[string]struct{}{}
+	if existing, err := readLines(subsPath); err == nil {
+		for _, h := range existing {
+			known[strings.ToLower(strings.TrimSpace(h))] = struct{}{}
+		}
+	}
+
 	var candidates []string
+	seen := map[string]struct{}{}
+	skipped := 0
 	for _, d := range domains {
-		d = strings.TrimSpace(d)
+		d = strings.ToLower(strings.TrimSpace(d))
 		if d == "" {
 			continue
 		}
 		for _, w := range words {
-			w = strings.TrimSpace(w)
+			w = strings.ToLower(strings.TrimSpace(w))
 			if w == "" || strings.HasPrefix(w, "#") {
 				continue
 			}
-			candidates = append(candidates, w+"."+d)
+			c := w + "." + d
+			if _, dup := seen[c]; dup {
+				continue
+			}
+			seen[c] = struct{}{}
+			if _, ok := known[c]; ok {
+				skipped++
+				continue
+			}
+			candidates = append(candidates, c)
 		}
+	}
+	if skipped > 0 {
+		logf("vhost: skipping %d candidate(s) already known from DNS", skipped)
 	}
 	if len(candidates) == 0 {
 		warn("No vhost candidates to try, skipping vhost discovery")
