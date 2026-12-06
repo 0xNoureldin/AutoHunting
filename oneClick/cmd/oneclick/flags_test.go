@@ -230,15 +230,15 @@ func TestMergeRunsAddsUpOneLinePerSource(t *testing.T) {
 			t.Errorf("%s = %+v, want status %q raw %d queries %d", name, e, status, raw, queries)
 		}
 	}
-	check("urlscan", statOK, 76, 1)              // skipped in the round: unchanged
-	check("commoncrawl", statPartial, 488, 9)    // cut short stays partial
-	check("webarchive", statError, 0, 7)         // failed stays failed
-	check("sitemap.xml", statPartial, 44893, 27) // not reached, then done by the round: results, but flagged
-	check("robots.txt", statOK, 110, 32)         // both runs added up
-	check("crawl", statOK, 30, 3)                // only ran in the round
+	check("urlscan", statOK, 76, 1)           // skipped in the round: unchanged
+	check("commoncrawl", statPartial, 488, 9) // cut short stays partial
+	check("webarchive", statError, 0, 7)      // failed stays failed
+	check("sitemap.xml", statOK, 44893, 27)   // never reached by the stopped run, done by the round
+	check("robots.txt", statOK, 110, 32)      // both runs added up
+	check("crawl", statOK, 30, 3)             // only ran in the round
 	check("fuzz", statSkipped, 0, 0)
-	if !strings.Contains(got["sitemap.xml"].Error, "not reached") {
-		t.Errorf("sitemap.xml lost the reason it is flagged: %q", got["sitemap.xml"].Error)
+	if got["sitemap.xml"].Error != "" {
+		t.Errorf("sitemap.xml kept a stale error: %q", got["sitemap.xml"].Error)
 	}
 	// The inputs are not modified (they are re-read on every report).
 	if main[4].Raw != 10 {

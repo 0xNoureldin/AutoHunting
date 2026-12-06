@@ -185,8 +185,9 @@ func collectStats(dir string) []*sourceStat {
 
 // mergeRuns adds up the entries of several runs of the same tool, one
 // entry per (stage, source). A source that was skipped in one run and ran
-// in another counts as having run; a source that failed or was cut short
-// in any run is never reported better than "partial".
+// in another counts as having run, and so does one a stopped run never
+// reached; a source that failed or was cut short in any run is never
+// reported better than "partial".
 func mergeRuns(runs [][]*sourceStat) []*sourceStat {
 	type key struct{ stage, source string }
 	idx := map[key]*sourceStat{}
@@ -206,7 +207,9 @@ func mergeRuns(runs [][]*sourceStat) []*sourceStat {
 			switch {
 			case e.Status == statSkipped:
 				continue // the earlier entry already says more
-			case cur.Status == statSkipped:
+			case cur.Status == statSkipped, cur.Status == statError && cur.Queries == 0 && cur.Raw == 0:
+				// Skipped, or never reached before the run was stopped:
+				// the earlier entry says nothing about the source itself.
 				*cur = *e
 				troubled[k] = e.Status == statError || e.Status == statPartial
 				continue
