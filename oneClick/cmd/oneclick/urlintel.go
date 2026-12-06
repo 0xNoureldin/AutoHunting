@@ -290,6 +290,8 @@ type jsScanResult struct {
 		Line     int    `json:"line"`
 		Source   string `json:"source"`
 		Verified string `json:"verified"`
+		File     string `json:"file"`
+		Details  string `json:"details"`
 	} `json:"secret_matches"`
 }
 
@@ -307,6 +309,12 @@ type secretGroup struct {
 	// Source says where it was found: "live", "archive" (a file that only
 	// exists in the Wayback Machine now) or "sourcemap".
 	Source string `json:"source,omitempty"`
+	// Line is the line of the first occurrence (in the beautified file, or
+	// in File when the match came from a source map); Details carries
+	// decoded information such as a JWT's header and payload.
+	Line    int    `json:"line,omitempty"`
+	File    string `json:"file,omitempty"`
+	Details string `json:"details,omitempty"`
 }
 
 type jsFindings struct {
@@ -348,7 +356,7 @@ func parseJSAnalysis(path string, roots []string) (jsFindings, error) {
 				continue
 			}
 			idx[k] = len(f.Secrets)
-			f.Secrets = append(f.Secrets, secretGroup{Pattern: m.Pattern, Value: m.Value, URLs: []string{r.URL}, Context: m.Context, Verified: m.Verified, Source: m.Source})
+			f.Secrets = append(f.Secrets, secretGroup{Pattern: m.Pattern, Value: m.Value, URLs: []string{r.URL}, Context: m.Context, Verified: m.Verified, Source: m.Source, Line: m.Line, File: m.File, Details: m.Details})
 		}
 		addAll(ep, r.Endpoints)
 		addAll(pa, r.Parameters)

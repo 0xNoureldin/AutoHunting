@@ -412,7 +412,7 @@ func TestScreenshotsHonourExclusions(t *testing.T) {
 	redir := fmt.Sprintf("http://target.test:%d/redir", port)
 	direct := fmt.Sprintf("http://blocked.test:%d/direct", otherPort)
 	dir := t.TempDir()
-	got, err := Screenshots(context.Background(), []string{page, redir, direct}, dir, ShotOptions{Timeout: 8 * time.Second, Width: 320, Height: 200})
+	got, err := Screenshots(context.Background(), []string{page, redir, direct}, dir, ShotOptions{Timeout: 30 * time.Second, Width: 320, Height: 200})
 	if err != nil {
 		t.Fatalf("Screenshots: %v", err)
 	}

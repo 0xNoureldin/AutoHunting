@@ -26,6 +26,9 @@ import (
 
 func (p *pipeline) stageExtras() {
 	p.stage("Extras (related domains, GitHub leaks, nuclei, screenshots)")
+	if c := p.cfg; !c.Related && c.GithubOrg == "" && !c.Nuclei && !c.Screenshots {
+		logf("none requested (-related, -github-org, -nuclei, -screenshots)")
+	}
 	p.extraRelated()
 	p.extraGithub()
 	p.extraNuclei()
