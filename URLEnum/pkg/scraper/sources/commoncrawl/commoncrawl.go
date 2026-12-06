@@ -1,3 +1,10 @@
+// Package commoncrawl pulls the URLs Common Crawl has captured for a domain
+// and its subdomains from the Common Crawl index (CDX) API.
+//
+// Every Common Crawl index covers one crawl of a few weeks, and each crawl
+// only visits a sample of a site. Querying just the newest index therefore
+// misses most of what Common Crawl knows, so Search queries the newest
+// indexCount indexes and merges the results.
 package commoncrawl
 
 import (
@@ -10,11 +17,27 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-    "strconv"
+
 	"github.com/corpix/uarand"
+)
+
+// indexCount is how many of the newest Common Crawl indexes one Search
+// queries.
+const indexCount = 4
+
+// CollInfoURL lists the available indexes, newest first. It is a variable so
+// tests can serve a canned list (whose cdx-api URLs point at a local server).
+var CollInfoURL = "https://index.commoncrawl.org/collinfo.json"
+
+// Delays between requests; variables so tests don't have to sleep.
+var (
+	retryBaseDelay = 500 * time.Millisecond
+	requestJitter  = func() time.Duration { return time.Duration(100+rand.Intn(200)) * time.Millisecond }
 )
 
 type Source struct {
@@ -31,6 +54,16 @@ func New(apiKeys []string) *Source {
 	return &Source{apiKeys: apiKeys}
 }
 
+// SearchBudget gives one Search a per-request timeout for the index list
+// plus one for each index it queries.
+func (s *Source) SearchBudget(perRequest time.Duration) time.Duration {
+	return perRequest * (indexCount + 1)
+}
+
+// Search queries the newest indexCount indexes for query and its subdomains
+// and returns the merged, deduplicated URLs. An index that fails does not
+// discard what the others returned: the URLs collected are returned together
+// with an error saying how many index queries failed.
 func (s *Source) Search(ctx context.Context, query string, client *http.Client) ([]string, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
@@ -43,7 +76,7 @@ func (s *Source) Search(ctx context.Context, query string, client *http.Client) 
 		ctx = context.Background()
 	}
 
-	api, err := latestCDXAPI(ctx, client)
+	apis, err := latestCDXAPIs(ctx, client)
 	if err != nil {
 		return nil, err
 	}
@@ -57,34 +90,66 @@ func (s *Source) Search(ctx context.Context, query string, client *http.Client) 
 		query + "/*",
 	}
 
-	seen := make(map[string]struct{})
-	out := make([]string, 0, 512)
-
-	for _, pat := range patterns {
-		urls, err := cdxQueryWithRetry(ctx, client, api, pat)
-		if err != nil {
-			// If it's a hard error, bubble it up.
-			// But allow partial results from the other pattern if we already got some.
-			if len(out) > 0 && isSoftErr(err) {
-				continue
-			}
-			return out, err
+	var (
+		seen     = make(map[string]struct{})
+		out      = make([]string, 0, 512)
+		failed   int
+		firstErr error
+	)
+	for _, api := range apis {
+		// Each index gets its own slice of the budget, so one slow index
+		// cannot starve the ones after it.
+		ictx, cancel := ctx, context.CancelFunc(func() {})
+		if client.Timeout > 0 {
+			ictx, cancel = context.WithTimeout(ctx, client.Timeout)
 		}
-
-		for _, u := range urls {
-			u = strings.TrimSpace(u)
-			if u == "" {
+		for _, pat := range patterns {
+			urls, err := cdxQueryWithRetry(ictx, client, api, pat)
+			if err != nil {
+				failed++
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s: %w", indexName(api), err)
+				}
+				if ictx.Err() != nil {
+					break // this index's time is up; move on to the next
+				}
 				continue
 			}
-			if _, ok := seen[u]; ok {
-				continue
+			for _, u := range urls {
+				u = strings.TrimSpace(u)
+				if u == "" {
+					continue
+				}
+				if _, ok := seen[u]; ok {
+					continue
+				}
+				seen[u] = struct{}{}
+				out = append(out, u)
 			}
-			seen[u] = struct{}{}
-			out = append(out, u)
+		}
+		cancel()
+		if ctx.Err() != nil {
+			if firstErr == nil {
+				firstErr = ctx.Err()
+			}
+			break
 		}
 	}
 
+	if firstErr != nil {
+		return out, fmt.Errorf("commoncrawl: %d quer(ies) across %d index(es) failed, kept %d URL(s); first error: %w",
+			failed, len(apis), len(out), firstErr)
+	}
 	return out, nil
+}
+
+// indexName shortens ".../CC-MAIN-2025-47-index" to "CC-MAIN-2025-47-index"
+// for error messages.
+func indexName(api string) string {
+	if u, err := url.Parse(api); err == nil && path.Base(u.Path) != "." && path.Base(u.Path) != "/" {
+		return path.Base(u.Path)
+	}
+	return api
 }
 
 // -------------------- CDX querying + parsing --------------------
@@ -92,18 +157,19 @@ func (s *Source) Search(ctx context.Context, query string, client *http.Client) 
 func cdxQueryWithRetry(ctx context.Context, client *http.Client, apiBase string, urlPattern string) ([]string, error) {
 	const (
 		maxRetries = 6
-		baseDelay  = 500 * time.Millisecond
 		maxDelay   = 20 * time.Second
 	)
+	baseDelay := retryBaseDelay
 
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
+		// small jitter helps under concurrency
+		if err := sleepExact(ctx, requestJitter()); err != nil {
+			return nil, err
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-
-		// small jitter helps under concurrency
-		time.Sleep(time.Duration(100+rand.Intn(200)) * time.Millisecond)
 
 		urls, retry, err := cdxQueryOnce(ctx, client, apiBase, urlPattern)
 		if err == nil && !retry {
@@ -252,63 +318,82 @@ type ccCollection struct {
 
 var (
 	ccMu     sync.Mutex
-	ccCached string
+	ccCached []string
 )
 
-func latestCDXAPI(ctx context.Context, client *http.Client) (string, error) {
+// latestCDXAPIs returns the CDX endpoints of the newest indexCount indexes,
+// newest first. The list is fetched once per process.
+func latestCDXAPIs(ctx context.Context, client *http.Client) ([]string, error) {
 	ccMu.Lock()
 	cached := ccCached
 	ccMu.Unlock()
-	if cached != "" {
+	if len(cached) > 0 {
 		return cached, nil
 	}
 
-	api, err := fetchLatestCDXAPI(ctx, client)
+	apis, err := fetchLatestCDXAPIs(ctx, client, indexCount)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	ccMu.Lock()
-	ccCached = api
+	ccCached = apis
 	ccMu.Unlock()
 
-	return api, nil
+	return apis, nil
 }
 
-func fetchLatestCDXAPI(ctx context.Context, client *http.Client) (string, error) {
+func fetchLatestCDXAPIs(ctx context.Context, client *http.Client, n int) ([]string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if client == nil {
-		return "", fmt.Errorf("nil http client")
+		return nil, fmt.Errorf("nil http client")
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://index.commoncrawl.org/collinfo.json", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", CollInfoURL, nil)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	req.Header.Set("User-Agent", uarand.GetRandom())
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer resp.Body.Close()
 
 	// Retryable statuses should be handled by caller; here keep it simple.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("commoncrawl collinfo status %d", resp.StatusCode)
+		return nil, fmt.Errorf("commoncrawl collinfo status %d", resp.StatusCode)
 	}
 
 	var collections []ccCollection
 	if err := json.NewDecoder(resp.Body).Decode(&collections); err != nil {
-		return "", fmt.Errorf("parse collinfo: %w", err)
-	}
-	if len(collections) == 0 || strings.TrimSpace(collections[0].CDXAPI) == "" {
-		return "", fmt.Errorf("no collections returned")
+		return nil, fmt.Errorf("parse collinfo: %w", err)
 	}
 
-	return collections[0].CDXAPI, nil
+	// collinfo.json lists the indexes newest first.
+	apis := make([]string, 0, n)
+	seen := map[string]struct{}{}
+	for _, c := range collections {
+		api := strings.TrimSpace(c.CDXAPI)
+		if api == "" {
+			continue
+		}
+		if _, dup := seen[api]; dup {
+			continue
+		}
+		seen[api] = struct{}{}
+		apis = append(apis, api)
+		if len(apis) == n {
+			break
+		}
+	}
+	if len(apis) == 0 {
+		return nil, fmt.Errorf("no collections returned")
+	}
+	return apis, nil
 }
 
 // -------------------- helpers --------------------
@@ -329,24 +414,13 @@ func isRetryableNetErr(err error) bool {
 		strings.Contains(s, "no such host")
 }
 
-// isSoftErr is used to allow partial results when one pattern fails
-func isSoftErr(err error) bool {
-	if err == nil {
-		return true
-	}
-	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "retryable") ||
-		strings.Contains(s, "timeout") ||
-		strings.Contains(s, "dial tcp") ||
-		strings.Contains(s, "connection refused") ||
-		strings.Contains(s, "503") ||
-		strings.Contains(s, "429")
-}
-
 func sleepBackoff(ctx context.Context, attempt int, base, max time.Duration) error {
 	d := base * time.Duration(1<<attempt)
 	if d > max {
 		d = max
+	}
+	if d <= 0 {
+		return ctx.Err()
 	}
 	// jitter: 0.5x .. 1.5x
 	j := time.Duration(rand.Int63n(int64(d)))
@@ -356,7 +430,7 @@ func sleepBackoff(ctx context.Context, attempt int, base, max time.Duration) err
 
 func sleepExact(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
-		return nil
+		return ctx.Err()
 	}
 	t := time.NewTimer(d)
 	defer t.Stop()
@@ -386,4 +460,4 @@ func parseRetryAfter(v string) (time.Duration, bool) {
 		return d, true
 	}
 	return 0, false
-} 
+}

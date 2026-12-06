@@ -67,3 +67,7 @@ func ResolveSources(apiKeys map[string][]string) (active []scraper.Source, skipp
 var placeholderKey = regexp.MustCompile(`YOUR_|^[A-Z_:]+$`)
 
 func isPlaceholder(k string) bool { return placeholderKey.MatchString(k) }
+
+// IsPlaceholderKey reports whether k is a template value rather than a real
+// key (so it is neither used as a key nor treated as a secret to redact).
+func IsPlaceholderKey(k string) bool { return isPlaceholder(k) }

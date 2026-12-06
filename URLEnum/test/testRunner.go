@@ -1,8 +1,10 @@
 package test
 
 import (
+	"bytes"
 	"context"
-	"crypto/tls"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -18,7 +20,9 @@ import (
 	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/active/wellknown"
 	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/scraper"
 	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/scraper/sources"
+	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/scraper/sources/webarchive"
 	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/utils"
+	"github.com/noureldinSAF/AutoHunting/netx"
 )
 
 // passiveQueryPause spaces out consecutive queries from the same worker to
@@ -36,12 +40,28 @@ const apiQueryPause = 3 * time.Second
 // scheme (if any) a seed host answers on before crawling/fuzzing it.
 const liveProbeTimeoutCap = 10 * time.Second
 
-func Run(opts *Options) error {
-	opts.queries = utils.ExtractDomainsFromString(opts.Domain)
-	if opts.Domain == "" && opts.Input == "" {
-		logify.Fatalf("No domain or input file specified")
-	}
+// checkpointInterval is how often the output file is rewritten while a
+// phase is running (in addition to the write after every phase). A variable
+// so tests can shorten it.
+var checkpointInterval = 30 * time.Second
 
+// resolveSources picks the passive sources that will run. A variable so
+// tests can substitute sources that don't talk to the real archives.
+var resolveSources = sources.ResolveSources
+
+// Seeds-provided and passive-disabled reasons, as written to the stats file.
+const (
+	reasonSeedsProvided = "seeds provided by caller"
+	reasonNoPassive     = "disabled (-no-passive)"
+	reasonNoQueries     = "no domain to query (-d/-i not given)"
+)
+
+func Run(opts *Options) error {
+	// Inputs. -d/-i name the domains the passive sources are queried for
+	// and, unless -seeds is given, the hosts probed for the active methods.
+	// A run with only -seeds (active methods on hosts the caller already
+	// knows are live) needs neither.
+	opts.queries = nil
 	if opts.Input != "" {
 		var err error
 		opts.queries, err = utils.ReadInputFromFile(opts.Input)
@@ -49,9 +69,55 @@ func Run(opts *Options) error {
 			logify.Errorf("Error reading queries from file %s: %v", opts.Input, err)
 			return err
 		}
+	} else {
+		for _, q := range utils.ExtractDomainsFromString(opts.Domain) {
+			if q = strings.TrimSpace(q); q != "" {
+				opts.queries = append(opts.queries, q)
+			}
+		}
 	}
 
-	if len(opts.queries) == 0 {
+	// -scope: when given, nothing outside these root domains is recorded,
+	// probed or crawled.
+	var scope func(host string) bool
+	if opts.ScopeFile != "" {
+		lines, err := utils.ReadInputFromFile(opts.ScopeFile)
+		if err != nil {
+			logify.Errorf("Error reading scope file %s: %v", opts.ScopeFile, err)
+			return err
+		}
+		roots := utils.ParseScopeRoots(lines)
+		if len(roots) == 0 {
+			// Running unscoped because the scope file was empty would be
+			// the opposite of what was asked for.
+			err := fmt.Errorf("scope file %s has no root domains", opts.ScopeFile)
+			logify.Errorf("%v", err)
+			return err
+		}
+		scope = utils.ScopeFromRoots(roots)
+		logify.Infof("Scope: %d root domain(s) from %s", len(roots), opts.ScopeFile)
+	}
+
+	// -seeds: live base URLs supplied by the caller.
+	seedsGiven := opts.SeedsFile != ""
+	var givenSeeds []string
+	if seedsGiven {
+		lines, err := utils.ReadInputFromFile(opts.SeedsFile)
+		if err != nil {
+			logify.Errorf("Error reading seeds file %s: %v", opts.SeedsFile, err)
+			return err
+		}
+		var bad int
+		givenSeeds, bad = parseSeeds(lines)
+		if bad > 0 {
+			logify.Errorf("%d line(s) of %s are not http(s) base URLs and were ignored", bad, opts.SeedsFile)
+		}
+	}
+
+	if len(opts.queries) == 0 && !seedsGiven {
+		if opts.Domain == "" && opts.Input == "" {
+			logify.Fatalf("No domain or input file specified")
+		}
 		logify.Fatalf("No domain specified for enumeration")
 	}
 
@@ -67,12 +133,15 @@ func Run(opts *Options) error {
 	if err != nil {
 		logify.Fatalf("Failed to read config: %v", err)
 	}
+	// Every error text that is logged or written to the stats file goes
+	// through this: some APIs take their key in the URL, and Go's HTTP
+	// errors quote the URL.
+	red := newRedactor(apiKeys)
 
 	// Shared results across all workers, deduped by utils.DedupKey (same
 	// endpoint + same parameter names), keeping the first full URL seen --
-	// query string included -- as the representative.
-	allResults := make(map[string]string)
-	var resultsMu sync.Mutex
+	// query string included -- as the representative (https preferred).
+	results := utils.NewURLSet()
 
 	// addResult reports whether u was a new unique URL, so every source and
 	// method can be credited with how many URLs only it contributed.
@@ -81,29 +150,20 @@ func Run(opts *Options) error {
 		if u == "" || !utils.IsInformationalURL(u) {
 			return false
 		}
-		key := utils.DedupKey(u)
-		if key == "" {
+		if scope != nil && !scope(utils.HostOfURL(u)) {
 			return false
 		}
-		rep := utils.CanonicalURL(u)
-		if rep == "" {
-			rep = u
-		}
+		return results.Add(u)
+	}
+	stats := newStatsCollector(red)
+	resultCount := results.Len
 
-		resultsMu.Lock()
-		defer resultsMu.Unlock()
-		if _, exists := allResults[key]; !exists {
-			allResults[key] = rep
-			return true
-		}
-		return false
-	}
-	stats := newStatsCollector()
-	resultCount := func() int {
-		resultsMu.Lock()
-		defer resultsMu.Unlock()
-		return len(allResults)
-	}
+	// The output file is rewritten after every phase and, while a phase
+	// runs, every checkpointInterval -- an interrupted run keeps what it
+	// had found instead of losing hours of passive results.
+	out := &outputWriter{path: opts.Output, set: results}
+	stopCheckpoints := out.startPeriodic(checkpointInterval)
+	defer stopCheckpoints()
 
 	p := opts.PassiveConcurrency
 	a := opts.ActiveConcurrency
@@ -116,47 +176,66 @@ func Run(opts *Options) error {
 	crawlWorkers := max(1, a/2)
 	headlessWorkers := max(1, a-crawlWorkers)
 
-	logify.Infof("Worker split => webarchive=%d, commoncrawl=%d, crawl=%d, headless=%d",
+	logify.Infof("Worker split => webarchive=%d, commoncrawl=%d, crawl=%d, headless tabs=%d",
 		webWorkers, ccWorkers, crawlWorkers, headlessWorkers,
 	)
 
 	// =========================
 	// Passive enumeration
 	// =========================
-	srcs, skipped := sources.ResolveSources(apiKeys)
-	for _, sk := range skipped {
-		stats.skip(sk.Name, "passive", sk.Reason)
-	}
-	if len(skipped) > 0 {
-		names := make([]string, 0, len(skipped))
-		for _, sk := range skipped {
-			names = append(names, sk.Name)
-		}
-		logify.Errorf("URL sources skipped for lack of an API key (add keys to config.yaml to enable): %s", strings.Join(names, ", "))
-	}
-
 	timeout := time.Duration(opts.Timeout) * time.Second
-	var wg sync.WaitGroup
-	for _, src := range srcs {
-		name := strings.ToLower(strings.TrimSpace(src.Name()))
-		workers, pause, label := 1, apiQueryPause, strings.ToUpper(name)
-		switch name {
-		case "webarchive":
-			workers, pause, label = webWorkers, passiveQueryPause, "WEB"
-		case "commoncrawl":
-			workers, pause, label = ccWorkers, passiveQueryPause, "CC"
+	switch {
+	case opts.NoPassive:
+		for _, src := range sources.AllSources {
+			stats.skip(src.Name(), "passive", reasonNoPassive)
 		}
-		wg.Add(1)
-		go func(src scraper.Source, workers int, pause time.Duration, label string) {
-			defer wg.Done()
-			start := time.Now()
-			raw, added, queries, failed, lastErr := runPassiveSource(src, label, workers, pause, opts.queries, timeout, addResult, resultCount)
-			stats.record(src.Name(), "passive", queries, failed, raw, added, time.Since(start), lastErr)
-			logify.Infof("[source] %s: %d URL(s) returned, %d new unique, %d/%d quer(ies) failed (%s)",
-				src.Name(), raw, added, failed, queries, time.Since(start).Round(time.Millisecond))
-		}(src, workers, pause, label)
+		logify.Infof("Passive sources skipped (-no-passive)")
+	case len(opts.queries) == 0:
+		for _, src := range sources.AllSources {
+			stats.skip(src.Name(), "passive", reasonNoQueries)
+		}
+		logify.Infof("Passive sources skipped: no domain given with -d/-i")
+	default:
+		srcs, skipped := resolveSources(apiKeys)
+		for _, sk := range skipped {
+			stats.skip(sk.Name, "passive", sk.Reason)
+		}
+		if len(skipped) > 0 {
+			names := make([]string, 0, len(skipped))
+			for _, sk := range skipped {
+				names = append(names, sk.Name)
+			}
+			logify.Errorf("URL sources skipped for lack of an API key (add keys to config.yaml to enable): %s", strings.Join(names, ", "))
+		}
+
+		var wg sync.WaitGroup
+		for _, src := range srcs {
+			name := strings.ToLower(strings.TrimSpace(src.Name()))
+			workers, pause, label := 1, apiQueryPause, strings.ToUpper(name)
+			switch name {
+			case "webarchive":
+				workers, pause, label = webWorkers, passiveQueryPause, "WEB"
+			case "commoncrawl":
+				workers, pause, label = ccWorkers, passiveQueryPause, "CC"
+			}
+			wg.Add(1)
+			go func(src scraper.Source, workers int, pause time.Duration, label string) {
+				defer wg.Done()
+				start := time.Now()
+				raw, added, queries, failed, lastErr := runPassiveSource(src, label, workers, pause, opts.queries, timeout, addResult, resultCount, red)
+				stats.record(src.Name(), "passive", queries, failed, raw, added, time.Since(start), lastErr)
+				logify.Infof("[source] %s: %d URL(s) returned, %d new unique, %d/%d quer(ies) failed (%s)",
+					src.Name(), raw, added, failed, queries, time.Since(start).Round(time.Millisecond))
+			}(src, workers, pause, label)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
+	out.checkpoint("passive sources")
+	if opts.MetaFile != "" {
+		// The Wayback metadata is complete once the passive phase is over;
+		// write it now so an interrupted active phase cannot lose it.
+		writeMeta(opts.MetaFile, scope)
+	}
 
 	// =========================
 	// Active Enumeration (crawl, then headless) -- gated on -active.
@@ -180,58 +259,87 @@ func Run(opts *Options) error {
 			perTargetTimeout = 30 * time.Second
 		}
 
-		// Only spend crawl/headless/fuzz time on hosts that actually answer
-		// HTTP, and on the scheme they answer on. Passive subdomain sources
-		// return plenty of names that no longer serve anything; each one
-		// used to tie up a crawl worker, a full Chrome launch, and a fuzz
-		// baseline until it timed out. Plain-HTTP-only hosts used to be
-		// missed entirely, since every seed was hard-coded to https://.
-		candidates := buildActiveSeedsFromQueries(opts.queries)
-		probeTimeout := min(perTargetTimeout, liveProbeTimeoutCap)
-		seedStart := time.Now()
-		activeSeeds := resolveLiveSeeds(candidates, a*2, probeTimeout)
-		logify.Infof("Started active-seed enumeration: %d/%d host(s) answer HTTP(S) (active=%v, fuzz=%v, robots/sitemap=%v)",
-			len(activeSeeds), len(candidates), opts.ActiveEnabled, len(wordlist) > 0, !opts.NoWellKnown)
+		var activeSeeds []string
+		if seedsGiven {
+			// The caller already knows which hosts are live and on which
+			// scheme: don't probe anything.
+			activeSeeds = usableSeeds(givenSeeds, scope)
+			stats.skip("live-hosts", "active", reasonSeedsProvided)
+			logify.Infof("Started active-seed enumeration: %d seed(s) from %s, %d usable (active=%v, fuzz=%v, robots/sitemap=%v)",
+				len(givenSeeds), opts.SeedsFile, len(activeSeeds), opts.ActiveEnabled, len(wordlist) > 0, !opts.NoWellKnown)
+			for _, s := range activeSeeds {
+				addResult(s)
+			}
+		} else {
+			// Only spend crawl/headless/fuzz time on hosts that actually
+			// answer HTTP, and on the scheme they answer on. Passive
+			// subdomain sources return plenty of names that no longer serve
+			// anything; each one used to tie up a crawl worker, a browser
+			// tab, and a fuzz baseline until it timed out.
+			candidates := usableHosts(buildActiveSeedsFromQueries(opts.queries), scope)
+			probeTimeout := min(perTargetTimeout, liveProbeTimeoutCap)
+			seedStart := time.Now()
+			activeSeeds = resolveLiveSeeds(candidates, a*2, probeTimeout)
+			logify.Infof("Started active-seed enumeration: %d/%d host(s) answer HTTP(S) (active=%v, fuzz=%v, robots/sitemap=%v)",
+				len(activeSeeds), len(candidates), opts.ActiveEnabled, len(wordlist) > 0, !opts.NoWellKnown)
 
-		seedNew := 0
-		for _, s := range activeSeeds {
-			if addResult(s) {
-				seedNew++
+			seedNew := 0
+			for _, s := range activeSeeds {
+				if addResult(s) {
+					seedNew++
+				}
+			}
+			stats.record("live-hosts", "active", len(candidates), 0, len(activeSeeds), seedNew, time.Since(seedStart), nil)
+		}
+		out.checkpoint("live hosts")
+
+		// What crawl and headless may record for a seed:
+		//   -scope given -> the scope;
+		//   -subs        -> every host sharing the seed's registrable domain;
+		//   neither      -> the seed's own host only (as before).
+		seedScope := func(seed string) func(host string) bool {
+			switch {
+			case scope != nil:
+				return scope
+			case opts.IncludeSubdomains:
+				return nil // the packages' default: the seed's registrable domain
+			default:
+				return utils.SameHost(utils.HostOfURL(seed))
 			}
 		}
-		stats.record("live-hosts", "active", len(candidates), 0, len(activeSeeds), seedNew, time.Since(seedStart), nil)
 
 		// robots.txt + sitemap.xml: a few requests per host, so it runs on
 		// every live host by default (not gated on -active).
 		if !opts.NoWellKnown {
 			runWellKnown(activeSeeds, a, min(perTargetTimeout, 60*time.Second), addResult, stats)
+			out.checkpoint("robots.txt/sitemap.xml")
 		}
 
 		if opts.ActiveEnabled {
 			// 1) Crawl tool (Colly)
-			crawlOpts := &crawl.Options{
-				MaxDepth:    2,
-				Parallelism: opts.ActiveConcurrency,
-				Timeout:     perTargetTimeout,
-				AllowQuery:  true,
-			}
 			runOverSeeds(activeSeeds, crawlWorkers, perTargetTimeout, "crawl", func(ctx context.Context, seed string) ([]string, error) {
-				return crawl.Enumerate(ctx, seed, opts.IncludeSubdomains, crawlOpts)
-			}, addResult, stats)
+				return crawl.Enumerate(ctx, seed, &crawl.Options{
+					MaxDepth:    4,
+					Parallelism: opts.ActiveConcurrency,
+					Timeout:     perTargetTimeout,
+					AllowQuery:  true,
+					Scope:       seedScope(seed),
+				})
+			}, addResult, stats, red)
+			out.checkpoint("crawl")
 
-			// 2) Headless tool (chromedp)
-			headlessOpts := headless.Options{
-				Concurrency:   opts.ActiveConcurrency,
+			// 2) Headless tool (chromedp): one browser, one tab per seed.
+			runHeadless(activeSeeds, headless.Options{
+				Concurrency:   headlessWorkers,
 				Timeout:       perTargetTimeout,
 				Wait:          8 * time.Second,
 				Headless:      true,
 				NoSandbox:     true,
 				DisableGPU:    true,
 				DisableDevShm: true,
-			}
-			runOverSeeds(activeSeeds, headlessWorkers, perTargetTimeout, "headless", func(ctx context.Context, seed string) ([]string, error) {
-				return headless.Enumerate(ctx, seed, opts.IncludeSubdomains, headlessOpts)
-			}, addResult, stats)
+				Scope:         scope, // nil: the seed's registrable domain
+			}, seedScope, addResult, stats, red)
+			out.checkpoint("headless")
 		} else {
 			stats.skip("crawl", "active", "disabled (needs -active)")
 			stats.skip("headless", "active", "disabled (needs -active)")
@@ -245,7 +353,8 @@ func Run(opts *Options) error {
 			}
 			runOverSeeds(activeSeeds, max(1, opts.ActiveConcurrency/2), perTargetTimeout, "fuzz", func(ctx context.Context, seed string) ([]string, error) {
 				return fuzz.Enumerate(ctx, seed, wordlist, fuzzOpts)
-			}, addResult, stats)
+			}, addResult, stats, red)
+			out.checkpoint("fuzz")
 		} else {
 			stats.skip("fuzz", "active", "disabled (needs -w wordlist)")
 		}
@@ -254,18 +363,14 @@ func Run(opts *Options) error {
 	}
 
 	// Output (sorted, so results are stable and diffable between runs)
-	resultsMu.Lock()
-	uniqueURLs := make([]string, 0, len(allResults))
-	for _, u := range allResults {
-		uniqueURLs = append(uniqueURLs, u)
-	}
-	resultsMu.Unlock()
-	sort.Strings(uniqueURLs)
-
+	stopCheckpoints()
 	if opts.Output != "" {
-		if err := utils.WriteOutputToFile(opts.Output, uniqueURLs); err != nil {
+		if err := out.flush(true); err != nil {
 			logify.Fatalf("Error writing output to file %s: %v", opts.Output, err)
 		}
+	}
+	if opts.MetaFile != "" {
+		writeMeta(opts.MetaFile, scope)
 	}
 
 	entries := stats.finalize()
@@ -279,6 +384,207 @@ func Run(opts *Options) error {
 	return nil
 }
 
+// newRedactor builds the redactor for every configured API key value
+// (template placeholders excluded).
+func newRedactor(apiKeys map[string][]string) *utils.Redactor {
+	var secrets []string
+	for _, keys := range apiKeys {
+		for _, k := range keys {
+			if k = strings.TrimSpace(k); k != "" && !sources.IsPlaceholderKey(k) {
+				secrets = append(secrets, k)
+			}
+		}
+	}
+	return utils.NewRedactor(secrets...)
+}
+
+// outputWriter writes the result set to the output file, atomically, and
+// skips the write when nothing changed since the last one.
+type outputWriter struct {
+	path string
+	set  *utils.URLSet
+
+	mu      sync.Mutex
+	written bool
+	version uint64
+}
+
+// flush writes the current results. With force false it is a no-op when
+// the file already holds this version of the set.
+func (w *outputWriter) flush(force bool) error {
+	if w.path == "" {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !force && w.written && w.set.Version() == w.version {
+		return nil
+	}
+	urls, version := w.set.Sorted()
+	if err := utils.WriteLinesAtomic(w.path, urls); err != nil {
+		return err
+	}
+	w.written, w.version = true, version
+	return nil
+}
+
+// checkpoint writes the results after a phase; a failure is reported but
+// does not stop the run (the final write decides).
+func (w *outputWriter) checkpoint(after string) {
+	if err := w.flush(false); err != nil {
+		logify.Errorf("Could not write %s after %s: %v", w.path, after, err)
+	}
+}
+
+// startPeriodic rewrites the output every interval while results keep
+// arriving. The returned stop function is idempotent and waits for a write
+// in progress.
+func (w *outputWriter) startPeriodic(interval time.Duration) (stop func()) {
+	if w.path == "" || interval <= 0 {
+		return func() {}
+	}
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				w.checkpoint("a periodic checkpoint")
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(done)
+			<-finished
+		})
+	}
+}
+
+// metaLine is one line of the -meta file.
+type metaLine struct {
+	URL       string `json:"url"`
+	Timestamp string `json:"timestamp"`
+	Status    int    `json:"status"`
+	Mime      string `json:"mime"`
+}
+
+// writeMeta writes the Wayback metadata as JSON Lines. URLs are written in
+// the same canonical form as the output file (lowercase scheme and host, no
+// fragment, no default port) and limited to the scope when one is set. The
+// file is always created, so a caller can rely on it existing.
+func writeMeta(path string, scope func(host string) bool) {
+	entries := webarchive.Meta()
+	lines := make([]string, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false) // keep "&" in URLs readable
+	for _, e := range entries {
+		u := utils.CanonicalURL(e.URL)
+		if u == "" {
+			continue
+		}
+		if scope != nil && !scope(utils.HostOfURL(u)) {
+			continue
+		}
+		if _, dup := seen[u]; dup {
+			continue
+		}
+		seen[u] = struct{}{}
+		buf.Reset()
+		if err := enc.Encode(metaLine{URL: u, Timestamp: e.Timestamp, Status: e.Status, Mime: e.Mime}); err != nil {
+			continue
+		}
+		lines = append(lines, strings.TrimRight(buf.String(), "\n"))
+	}
+	if err := utils.WriteLinesAtomic(path, lines); err != nil {
+		logify.Errorf("Could not write Wayback metadata file %s: %v", path, err)
+		return
+	}
+	logify.Infof("Wrote Wayback metadata for %d URL(s) to %s", len(lines), path)
+}
+
+// parseSeeds turns the lines of a -seeds file into "<scheme>://host[:port]/"
+// base URLs (the form resolveLiveSeeds produces), dropping duplicates. A
+// line without a scheme is taken as https. bad counts lines that are not
+// http(s) URLs.
+func parseSeeds(lines []string) (seeds []string, bad int) {
+	seen := map[string]struct{}{}
+	for _, l := range lines {
+		l = strings.TrimSpace(l)
+		if l == "" || strings.HasPrefix(l, "#") {
+			continue
+		}
+		if !strings.Contains(l, "://") {
+			l = "https://" + l
+		}
+		u, err := url.Parse(l)
+		if err != nil || u.Host == "" || u.Hostname() == "" {
+			bad++
+			continue
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			bad++
+			continue
+		}
+		seed := scheme + "://" + strings.ToLower(u.Host) + "/"
+		if _, dup := seen[seed]; dup {
+			continue
+		}
+		seen[seed] = struct{}{}
+		seeds = append(seeds, seed)
+	}
+	return seeds, bad
+}
+
+// usableSeeds drops seeds that must not be touched: outside the scope, or
+// on the netx exclusion list.
+func usableSeeds(seeds []string, scope func(host string) bool) []string {
+	out := make([]string, 0, len(seeds))
+	var outOfScope, excluded int
+	for _, s := range seeds {
+		host := utils.HostOfURL(s)
+		switch {
+		case scope != nil && !scope(host):
+			outOfScope++
+		case netx.Excluded(host):
+			excluded++
+		default:
+			out = append(out, s)
+		}
+	}
+	if outOfScope+excluded > 0 {
+		logify.Infof("Not using %d seed(s): %d outside the scope, %d on the exclusion list", outOfScope+excluded, outOfScope, excluded)
+	}
+	return out
+}
+
+// usableHosts is usableSeeds for host[:port] candidates.
+func usableHosts(hosts []string, scope func(host string) bool) []string {
+	out := make([]string, 0, len(hosts))
+	var dropped int
+	for _, h := range hosts {
+		host := utils.CleanHost(h)
+		if (scope != nil && !scope(host)) || netx.Excluded(host) {
+			dropped++
+			continue
+		}
+		out = append(out, h)
+	}
+	if dropped > 0 {
+		logify.Infof("Not probing %d host(s) that are outside the scope or on the exclusion list", dropped)
+	}
+	return out
+}
+
 // runWellKnown collects robots.txt and sitemap.xml URLs from every live seed.
 func runWellKnown(seeds []string, workers int, perSeed time.Duration, add func(string) bool, stats *statsCollector) {
 	if len(seeds) == 0 {
@@ -286,12 +592,12 @@ func runWellKnown(seeds []string, workers int, perSeed time.Duration, add func(s
 		stats.record("sitemap.xml", "active", 0, 0, 0, 0, 0, nil)
 		return
 	}
+	// Target traffic: the netx transport with the target policy.
+	tr := netx.Transport()
+	tr.MaxIdleConnsPerHost = 2
 	client := &http.Client{
-		Timeout: min(perSeed, 30*time.Second),
-		Transport: &http.Transport{
-			TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
-			MaxIdleConnsPerHost: 2,
-		},
+		Timeout:   min(perSeed, 30*time.Second),
+		Transport: netx.Wrap(tr),
 	}
 	start := time.Now()
 	jobs := make(chan string, len(seeds))
@@ -344,20 +650,69 @@ func runWellKnown(seeds []string, workers int, perSeed time.Duration, add func(s
 		hosts, len(seeds), robotsRaw, robotsNew, smRaw, smNew)
 }
 
+// seedTally accumulates what one active method found over its seeds and
+// turns it into the method's stats entry and summary line.
+type seedTally struct {
+	label string
+	seeds int
+	start time.Time
+	add   func(string) bool
+	stats *statsCollector
+	red   *utils.Redactor
+
+	mu                 sync.Mutex
+	raw, added, failed int
+	lastErr            error
+}
+
+func newSeedTally(label string, seeds int, add func(string) bool, stats *statsCollector, red *utils.Redactor) *seedTally {
+	return &seedTally{label: label, seeds: seeds, start: time.Now(), add: add, stats: stats, red: red}
+}
+
+// result records one seed's outcome. Partial results (e.g. a crawl cut
+// short by its timeout) are still real URLs -- they are kept even on error.
+func (t *seedTally) result(seed string, found []string, err error) {
+	n := 0
+	for _, u := range found {
+		if t.add(u) {
+			n++
+		}
+	}
+	t.mu.Lock()
+	t.raw += len(found)
+	t.added += n
+	if err != nil {
+		t.failed++
+		t.lastErr = err
+	}
+	t.mu.Unlock()
+	if err != nil {
+		logify.Errorf("%s failed for %s: %s", t.label, seed, t.red.Error(err))
+	}
+}
+
+// failAll records that the method could not run at all.
+func (t *seedTally) failAll(err error) {
+	t.mu.Lock()
+	t.failed, t.lastErr = t.seeds, err
+	t.mu.Unlock()
+	logify.Errorf("%s could not run: %s", t.label, t.red.Error(err))
+}
+
+func (t *seedTally) finish() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	dur := time.Since(t.start)
+	t.stats.record(t.label, "active", t.seeds, t.failed, t.raw, t.added, dur, t.lastErr)
+	logify.Infof("[method] %s: %d seed(s), %d URL(s) found, %d new unique, %d seed(s) errored (%s)",
+		t.label, t.seeds, t.raw, t.added, t.failed, dur.Round(time.Millisecond))
+}
+
 // runOverSeeds runs fn over every seed with a bounded worker pool, giving
 // each seed its own timeout, and feeds whatever it finds to add.
-func runOverSeeds(seeds []string, workers int, perSeed time.Duration, label string, fn func(context.Context, string) ([]string, error), add func(string) bool, stats *statsCollector) {
-	start := time.Now()
-	var (
-		statMu                  sync.Mutex
-		raw, added, failedSeeds int
-		lastErr                 error
-	)
-	defer func() {
-		stats.record(label, "active", len(seeds), failedSeeds, raw, added, time.Since(start), lastErr)
-		logify.Infof("[method] %s: %d seed(s), %d URL(s) found, %d new unique, %d seed(s) errored (%s)",
-			label, len(seeds), raw, added, failedSeeds, time.Since(start).Round(time.Millisecond))
-	}()
+func runOverSeeds(seeds []string, workers int, perSeed time.Duration, label string, fn func(context.Context, string) ([]string, error), add func(string) bool, stats *statsCollector, red *utils.Redactor) {
+	tally := newSeedTally(label, len(seeds), add, stats, red)
+	defer tally.finish()
 	if len(seeds) == 0 {
 		return
 	}
@@ -376,29 +731,38 @@ func runOverSeeds(seeds []string, workers int, perSeed time.Duration, label stri
 				ctx, cancel := context.WithTimeout(context.Background(), perSeed)
 				found, err := fn(ctx, seed)
 				cancel()
-				// Partial results (e.g. a crawl cut short by its timeout)
-				// are still real URLs -- keep them even on error.
-				n := 0
-				for _, u := range found {
-					if add(u) {
-						n++
-					}
-				}
-				statMu.Lock()
-				raw += len(found)
-				added += n
-				if err != nil {
-					failedSeeds++
-					lastErr = err
-				}
-				statMu.Unlock()
-				if err != nil {
-					logify.Errorf("%s failed for %s: %v", label, seed, err)
-				}
+				tally.result(seed, found, err)
 			}
 		}()
 	}
 	wg.Wait()
+}
+
+// runHeadless loads every seed in a tab of one shared browser. seedScope
+// narrows what a seed may contribute beyond opts.Scope (without -subs and
+// -scope, only the seed's own host).
+func runHeadless(seeds []string, opts headless.Options, seedScope func(seed string) func(host string) bool, add func(string) bool, stats *statsCollector, red *utils.Redactor) {
+	tally := newSeedTally("headless", len(seeds), add, stats, red)
+	defer tally.finish()
+	if len(seeds) == 0 {
+		return
+	}
+	err := headless.EnumerateAll(context.Background(), seeds, opts, func(r headless.SeedResult) {
+		urls := r.URLs
+		if allowed := seedScope(r.Seed); allowed != nil {
+			kept := urls[:0:0]
+			for _, u := range urls {
+				if allowed(utils.HostOfURL(u)) {
+					kept = append(kept, u)
+				}
+			}
+			urls = kept
+		}
+		tally.result(r.Seed, urls, r.Err)
+	})
+	if err != nil {
+		tally.failAll(err)
+	}
 }
 
 // runPassiveSource queries src for the minimal covering set of domains
@@ -413,11 +777,11 @@ func runOverSeeds(seeds []string, workers int, perSeed time.Duration, label stri
 // fallback keeps the old behaviour's one advantage: a root with so much
 // archived data that its single query times out still gets covered piece
 // by piece.
-func runPassiveSource(src scraper.Source, label string, workers int, pause time.Duration, queries []string, timeout time.Duration, add func(string) bool, total func() int) (raw, added, queried, failedCount int, lastErr error) {
+func runPassiveSource(src scraper.Source, label string, workers int, pause time.Duration, queries []string, timeout time.Duration, add func(string) bool, total func() int, red *utils.Redactor) (raw, added, queried, failedCount int, lastErr error) {
 	roots, children := collapseQueries(queries)
 	logify.Infof("[%s] Querying %d root domain(s) covering %d input host(s)", label, len(roots), len(queries))
 
-	r := runPassiveQueries(src, label, workers, pause, roots, timeout, add, total)
+	r := runPassiveQueries(src, label, workers, pause, roots, timeout, add, total, red)
 	raw, added, queried, lastErr = r.raw, r.added, len(roots), r.lastErr
 	failedCount = len(r.failed)
 
@@ -427,7 +791,7 @@ func runPassiveSource(src scraper.Source, label string, workers int, pause time.
 	}
 	if len(retry) > 0 {
 		logify.Infof("[%s] %d root quer(ies) failed; falling back to %d individual subdomain quer(ies)", label, len(r.failed), len(retry))
-		r2 := runPassiveQueries(src, label, workers, pause, retry, timeout, add, total)
+		r2 := runPassiveQueries(src, label, workers, pause, retry, timeout, add, total, red)
 		raw += r2.raw
 		added += r2.added
 		queried += len(retry)
@@ -447,10 +811,19 @@ type passiveResult struct {
 
 // runPassiveQueries runs src.Search for every query with a bounded worker
 // pool and returns the queries that failed.
-func runPassiveQueries(src scraper.Source, label string, workers int, pause time.Duration, queries []string, timeout time.Duration, add func(string) bool, total func() int) passiveResult {
+func runPassiveQueries(src scraper.Source, label string, workers int, pause time.Duration, queries []string, timeout time.Duration, add func(string) bool, total func() int, red *utils.Redactor) passiveResult {
 	var res passiveResult
 	if len(queries) == 0 {
 		return res
+	}
+	// -timeout bounds one request. A source that pages through an archive
+	// or queries several indexes needs many requests per query, and says
+	// how long one whole Search may take.
+	budget := timeout
+	if b, ok := src.(scraper.Budgeted); ok {
+		if d := b.SearchBudget(timeout); d > budget {
+			budget = d
+		}
 	}
 	jobs := make(chan string, len(queries))
 	for _, q := range queries {
@@ -476,7 +849,7 @@ func runPassiveQueries(src scraper.Source, label string, workers int, pause time
 				first = false
 
 				logify.Infof("[%s-W%02d] Querying %s via %s", label, id, q, src.Name())
-				ctx, cancel := context.WithTimeout(context.Background(), timeout)
+				ctx, cancel := context.WithTimeout(context.Background(), budget)
 				urls, err := src.Search(ctx, q, client)
 				cancel()
 
@@ -495,7 +868,7 @@ func runPassiveQueries(src scraper.Source, label string, workers int, pause time
 				}
 				failedMu.Unlock()
 				if err != nil {
-					logify.Errorf("[%s-W%02d] %s failed for %s (%d partial URL(s) kept): %v", label, id, src.Name(), q, len(urls), err)
+					logify.Errorf("[%s-W%02d] %s failed for %s (%d partial URL(s) kept): %s", label, id, src.Name(), q, len(urls), red.Error(err))
 					continue
 				}
 				logify.Infof("[%s-W%02d] Done %s (%d URL(s), %d new). Total unique URLs so far: %d", label, id, q, len(urls), n, total())
@@ -623,14 +996,16 @@ func resolveLiveSeeds(hosts []string, concurrency int, timeout time.Duration) []
 	if concurrency <= 0 {
 		concurrency = 10
 	}
+	// Target traffic: the netx transport with the target policy (an
+	// excluded host fails here without a request being sent, so it is
+	// never reported live).
+	tr := netx.Transport()
+	tr.MaxIdleConnsPerHost = 1
+	tr.DisableKeepAlives = true
 	client := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
-			MaxIdleConnsPerHost: 1,
-			DisableKeepAlives:   true,
-		},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Timeout:       timeout,
+		Transport:     netx.Wrap(tr),
+		CheckRedirect: netx.NoRedirect,
 	}
 
 	var (

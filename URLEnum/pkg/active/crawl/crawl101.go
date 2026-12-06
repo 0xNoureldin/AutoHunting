@@ -1,18 +1,36 @@
+// Package crawl follows links from a seed with colly and returns the URLs
+// it sees.
+//
+// Two different questions decide what happens to a link:
+//
+//   - Is it recorded? Yes if its host is in scope (Options.Scope; by default
+//     every host sharing the seed's registrable domain). A link from
+//     www.example.com to app.example.com is a finding even though the crawl
+//     never goes there.
+//   - Is it visited? Only if it is on the seed's own host (or the host the
+//     seed URL itself redirects to -- example.com -> www.example.com). That
+//     keeps one crawl bounded to one site; the other in-scope hosts are
+//     seeds of their own.
+//
+// All requests go through netx, so the target policy (User-Agent, extra
+// headers, per-host rate limit, proxy, resolve overrides, exclusion list)
+// applies to the crawl as to every other active method.
 package crawl
 
 import (
 	"context"
-	"crypto/tls"
-	"net/http"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
-	"github.com/corpix/uarand"
+
 	"github.com/cyinnove/logify"
 	"github.com/gocolly/colly/v2"
+	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/utils"
+	"github.com/noureldinSAF/AutoHunting/netx"
 )
 
 type Options struct {
@@ -20,6 +38,11 @@ type Options struct {
 	Parallelism int
 	Timeout     time.Duration
 	AllowQuery  bool // keep query params
+
+	// Scope reports whether URLs on host (a bare hostname) are recorded.
+	// nil means "same registrable domain as the seed". Scope never widens
+	// what is visited: only the seed's host is crawled.
+	Scope func(host string) bool
 }
 
 // normalizeURL normalizes a URL by removing fragments and trailing slashes.
@@ -45,11 +68,14 @@ func normalizeURL(u *url.URL, allowQuery bool) string {
 	return normalized
 }
 
+// defaultMaxDepth is how many links deep a crawl goes from its seed (the
+// seed page is depth 1).
+const defaultMaxDepth = 4
+
 func defaultOptions(opts *Options) Options {
-	// FIX: do not reference runner variables here (opts.ActiveConcurrency/perTargetTimeout)
 	if opts == nil {
 		return Options{
-			MaxDepth:    2,
+			MaxDepth:    defaultMaxDepth,
 			Parallelism: 4,
 			Timeout:     15 * time.Second,
 			AllowQuery:  true,
@@ -58,7 +84,7 @@ func defaultOptions(opts *Options) Options {
 
 	o := *opts
 	if o.MaxDepth <= 0 {
-		o.MaxDepth = 2
+		o.MaxDepth = defaultMaxDepth
 	}
 	if o.Parallelism <= 0 {
 		o.Parallelism = 4
@@ -66,33 +92,13 @@ func defaultOptions(opts *Options) Options {
 	if o.Timeout <= 0 {
 		o.Timeout = 15 * time.Second
 	}
-	// If you want default true even when caller didn't set it:
-	// if !opts.AllowQuery { o.AllowQuery = true }
 	return o
 }
 
-// hostAllowed checks whether hostname is allowed relative to the rootHost.
-// If includeSubDomains is true, subdomains of rootHost are allowed.
-func hostAllowed(host, rootHost string, includeSubDomains bool) bool {
-	host = strings.ToLower(strings.TrimSpace(host))
-	rootHost = strings.ToLower(strings.TrimSpace(rootHost))
-
-	if host == "" || rootHost == "" {
-		return false
-	}
-	if host == rootHost {
-		return true
-	}
-	if !includeSubDomains {
-		return false
-	}
-	return strings.HasSuffix(host, "."+rootHost)
-}
-
-// Enumerate crawls starting from `start` and returns a unique list of normalized URLs visited/discovered.
-func Enumerate(ctx context.Context, start string, includeSubDomains bool, opts *Options) ([]string, error) {
-	logify.Infof("Starting crawl enumeration for %s (includeSubDomains=%v)", start, includeSubDomains)
-	// NOTE: removed fmt.Println to avoid slowing down concurrent runs
+// Enumerate crawls starting from `start` and returns a unique list of
+// normalized in-scope URLs visited or discovered, including -- for every
+// form -- its action with the names of its fields as a query string.
+func Enumerate(ctx context.Context, start string, opts *Options) ([]string, error) {
 	o := defaultOptions(opts)
 
 	if strings.TrimSpace(start) == "" {
@@ -110,22 +116,25 @@ func Enumerate(ctx context.Context, start string, includeSubDomains bool, opts *
 		return nil, fmt.Errorf("invalid start url: %q", start)
 	}
 
-	rootHost := strings.ToLower(startURL.Hostname())
+	seedHost := utils.CleanHost(startURL.Hostname())
+	inScope := o.Scope
+	if inScope == nil {
+		inScope = utils.SameRegistrableDomain(seedHost)
+	}
+	logify.Infof("Starting crawl enumeration for %s", start)
 
 	c := colly.NewCollector(
 		colly.MaxDepth(o.MaxDepth),
 		colly.Async(true),
 	)
 
-	c.UserAgent = uarand.GetRandom()
+	c.UserAgent = netx.UserAgent()
 	c.SetRequestTimeout(o.Timeout)
-	// Staging/internal hosts -- the most interesting ones -- very often
-	// serve self-signed or mismatched certificates. Verifying them made the
-	// crawl fail on the very first request and return nothing.
-	c.WithTransport(&http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		Proxy:           http.ProxyFromEnvironment,
-	})
+	// Target traffic: netx's transport (certificate errors ignored -- the
+	// staging/internal hosts worth crawling very often serve self-signed or
+	// mismatched certificates -- plus proxy and resolve overrides) wrapped
+	// with the target policy.
+	c.WithTransport(netx.Wrap(netx.Transport()))
 
 	_ = c.Limit(&colly.LimitRule{
 		DomainGlob:  "*",
@@ -136,19 +145,30 @@ func Enumerate(ctx context.Context, start string, includeSubDomains bool, opts *
 		mu   sync.Mutex
 		seen = make(map[string]struct{})
 		out  = make([]string, 0, 256)
+
+		// visitHosts is the seed host plus, at most, the host the seed URL
+		// redirected to.
+		visitHosts = map[string]struct{}{seedHost: {}}
 	)
 
-	emit := func(u *url.URL) {
-		if u == nil {
-			return
-		}
-		if u.Scheme == "" || u.Host == "" {
-			return
-		}
-		if !hostAllowed(u.Hostname(), rootHost, includeSubDomains) {
-			return
-		}
+	canVisit := func(host string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		_, ok := visitHosts[utils.CleanHost(host)]
+		return ok
+	}
 
+	// emit records u if it is in scope.
+	emit := func(u *url.URL) {
+		if u == nil || u.Host == "" {
+			return
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return
+		}
+		if !inScope(u.Hostname()) {
+			return
+		}
 		normalized := normalizeURL(u, o.AllowQuery)
 		if normalized == "" {
 			return
@@ -161,6 +181,32 @@ func Enumerate(ctx context.Context, start string, includeSubDomains bool, opts *
 		}
 		mu.Unlock()
 	}
+
+	// Redirects: an out-of-scope target is never requested; an in-scope one
+	// is recorded, and followed only where the crawl may go.
+	c.SetRedirectHandler(func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return http.ErrUseLastResponse
+		}
+		host := req.URL.Hostname()
+		if !inScope(host) {
+			return http.ErrUseLastResponse
+		}
+		emit(req.URL)
+		if canVisit(host) {
+			return nil
+		}
+		// The seed URL itself redirecting to another in-scope host
+		// (example.com -> www.example.com, http://host -> https://www.host):
+		// that host is where this site lives, so crawl it.
+		if len(via) > 0 && via[0].URL.String() == startURL.String() {
+			mu.Lock()
+			visitHosts[utils.CleanHost(host)] = struct{}{}
+			mu.Unlock()
+			return nil
+		}
+		return http.ErrUseLastResponse
+	})
 
 	c.OnRequest(func(r *colly.Request) {
 		// Respect ctx cancellation
@@ -206,12 +252,43 @@ func Enumerate(ctx context.Context, start string, includeSubDomains bool, opts *
 		if u.Scheme == "" || u.Hostname() == "" {
 			return
 		}
-		if !hostAllowed(u.Hostname(), rootHost, includeSubDomains) {
+
+		// Record every in-scope link; follow only those on the seed's host.
+		emit(u)
+		if canVisit(u.Hostname()) {
+			// Through the request, not the collector: that is what carries
+			// the depth, so MaxDepth actually bounds the crawl.
+			_ = e.Request.Visit(u.String())
+		}
+	})
+
+	// Forms: the names of a form's fields are inputs the application reads,
+	// and they appear in no link. Record them as the action URL with the
+	// names as (empty) query parameters -- never submitted, only reported.
+	c.OnHTML(`form`, func(e *colly.HTMLElement) {
+		select {
+		case <-ctx.Done():
 			return
+		default:
 		}
 
-		emit(u)
-		_ = c.Visit(u.String())
+		// A form without an action submits to the page it is on.
+		action := e.Request.URL.String()
+		if a := strings.TrimSpace(e.Attr("action")); a != "" {
+			if action = e.Request.AbsoluteURL(a); action == "" {
+				return
+			}
+		}
+		var names []string
+		e.ForEach(`input[name], select[name], textarea[name]`, func(_ int, field *colly.HTMLElement) {
+			names = append(names, field.Attr("name"))
+		})
+		if len(names) == 0 {
+			return
+		}
+		if u, err := url.Parse(utils.WithParamNames(action, names)); err == nil {
+			emit(u)
+		}
 	})
 
 	c.OnError(func(_ *colly.Response, _ error) {
@@ -224,6 +301,8 @@ func Enumerate(ctx context.Context, start string, includeSubDomains bool, opts *
 
 	c.Wait()
 
+	mu.Lock()
+	defer mu.Unlock()
 	if ctx.Err() != nil {
 		return out, ctx.Err()
 	}

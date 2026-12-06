@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/cyinnove/logify"
+	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/utils"
 )
 
 // Status values, shared (as plain strings) with SubEnum and oneClick.
@@ -42,10 +43,14 @@ type statsCollector struct {
 	mu      sync.Mutex
 	entries map[string]*SourceStat
 	order   []string
+	// red removes API keys from error texts before they are stored (and
+	// from there logged and written to the stats file). nil still blanks
+	// credential-named query parameters.
+	red *utils.Redactor
 }
 
-func newStatsCollector() *statsCollector {
-	return &statsCollector{entries: map[string]*SourceStat{}}
+func newStatsCollector(red *utils.Redactor) *statsCollector {
+	return &statsCollector{entries: map[string]*SourceStat{}, red: red}
 }
 
 func (c *statsCollector) get(name, typ string) *SourceStat {
@@ -72,7 +77,8 @@ func (c *statsCollector) record(name, typ string, queries, failed, raw, added in
 	s.New += added
 	s.DurationMs += dur.Milliseconds()
 	if err != nil {
-		s.Error = truncate(strings.Join(strings.Fields(err.Error()), " "), 200)
+		// Redact before truncating: a cut-off key would no longer match.
+		s.Error = truncate(strings.Join(strings.Fields(c.red.Error(err)), " "), 200)
 	}
 }
 

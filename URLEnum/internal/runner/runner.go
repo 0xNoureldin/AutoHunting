@@ -5,7 +5,7 @@ import (
 	"strings"
 	"sync"
 	"time"
-    //"math/rand"
+	//"math/rand"
 	"github.com/cyinnove/logify"
 	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/active/crawl"
 	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/active/headless"
@@ -62,7 +62,7 @@ func Run(opts *Options) error {
 	// =========================
 	// Passive Enumeration (concurrent over queries)
 	// =========================
-	
+
 	srcs := sources.GetAllSources(apiKeys)
 
 	jobs := make(chan string, len(opts.queries))
@@ -150,7 +150,7 @@ func Run(opts *Options) error {
 
 		// 1) Crawl tool (Colly)
 		crawlOpts := &crawl.Options{
-			MaxDepth:    2,
+			MaxDepth:    4,
 			Parallelism: opts.Concurrency,
 			Timeout:     perTargetTimeout,
 			AllowQuery:  true,
@@ -172,7 +172,9 @@ func Run(opts *Options) error {
 							return
 						default:
 						}
-						found, err := crawl.Enumerate(ctx, seed, opts.IncludeSubdomains, crawlOpts)
+						seedOpts := *crawlOpts
+						seedOpts.Scope = seedScope(seed, opts.IncludeSubdomains)
+						found, err := crawl.Enumerate(ctx, seed, &seedOpts)
 						if err != nil {
 							logify.Errorf("crawl failed for %s: %v", seed, err)
 							continue
@@ -227,7 +229,9 @@ func Run(opts *Options) error {
 							return
 						default:
 						}
-						found, err := headless.Enumerate(ctx, seed, opts.IncludeSubdomains, headlessOpts)
+						seedOpts := headlessOpts
+						seedOpts.Scope = seedScope(seed, opts.IncludeSubdomains)
+						found, err := headless.Enumerate(ctx, seed, seedOpts)
 						if err != nil {
 							logify.Errorf("headless failed for %s: %v", seed, err)
 							continue
@@ -267,4 +271,14 @@ func Run(opts *Options) error {
 	}
 
 	return nil
+}
+
+// seedScope is what crawl/headless may record for a seed: with subdomains
+// included, every host sharing the seed's registrable domain (the packages'
+// default, nil); otherwise the seed's own host only.
+func seedScope(seed string, includeSubdomains bool) func(host string) bool {
+	if includeSubdomains {
+		return nil
+	}
+	return utils.SameHost(utils.HostOfURL(seed))
 }

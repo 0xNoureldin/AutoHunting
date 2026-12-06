@@ -5,6 +5,7 @@ package virustotal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net/http"
@@ -46,7 +47,7 @@ func (s *Source) Search(ctx context.Context, query string, client *http.Client) 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, withoutURL(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -74,4 +75,17 @@ func (s *Source) Search(ctx context.Context, query string, client *http.Client) 
 		}
 	}
 	return out, nil
+}
+
+// withoutURL drops the request URL from an HTTP client error. The v2 API
+// takes the key as the "apikey" query parameter and Go's *url.Error prints
+// the whole URL ("Get \"https://...?apikey=<key>&domain=...\": context
+// deadline exceeded"), so the unmodified error would put the key in every
+// log line and stats file that reports a failed request.
+func withoutURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Errorf("virustotal %s request failed: %w", strings.ToLower(ue.Op), ue.Err)
+	}
+	return err
 }

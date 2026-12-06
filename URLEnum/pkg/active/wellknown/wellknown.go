@@ -10,6 +10,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/xml"
+	"golang.org/x/net/publicsuffix"
 	"io"
 	"net/http"
 	"net/url"
@@ -30,6 +31,8 @@ type Result struct {
 }
 
 // Enumerate fetches robots.txt and sitemaps for seed ("scheme://host[:port]/").
+// client must be a netx target client (netx.Client), so the requests follow
+// the target policy.
 func Enumerate(ctx context.Context, client *http.Client, seed string) (Result, error) {
 	var res Result
 	base, err := url.Parse(seed)
@@ -83,7 +86,9 @@ func fetch(ctx context.Context, client *http.Client, u string) ([]byte, bool) {
 	if err != nil {
 		return nil, false
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+	// No User-Agent is set here: these are target requests, and the netx
+	// client the runner passes in applies the one target policy
+	// (AUTOHUNTING_UA, or a current browser User-Agent by default).
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, false
@@ -204,10 +209,12 @@ func sameHost(base *url.URL, raw string) bool {
 	return lastLabels(u.Hostname()) == lastLabels(base.Hostname())
 }
 
+// lastLabels returns the registrable domain of h ("example.co.uk" for
+// "cdn.example.co.uk"), or h itself when it has none (an IP, a bare TLD).
 func lastLabels(h string) string {
-	parts := strings.Split(strings.ToLower(strings.TrimSuffix(h, ".")), ".")
-	if len(parts) > 2 {
-		parts = parts[len(parts)-2:]
+	h = strings.ToLower(strings.TrimSuffix(h, "."))
+	if d, err := publicsuffix.EffectiveTLDPlusOne(h); err == nil {
+		return d
 	}
-	return strings.Join(parts, ".")
+	return h
 }

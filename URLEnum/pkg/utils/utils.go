@@ -5,9 +5,11 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // ReadInputFromFile reads one entry per line, trimming whitespace and
@@ -35,21 +37,75 @@ func ReadInputFromFile(file string) ([]string, error) {
 	return cleaned, nil
 }
 
+// WriteOutputToFile writes one entry per line. The write is atomic (see
+// WriteLinesAtomic), so a reader -- or an interrupted run -- never sees a
+// half-written file.
 func WriteOutputToFile(file string, data []string) error {
-	f, err := os.Create(file)
+	return WriteLinesAtomic(file, data)
+}
+
+// WriteLinesAtomic writes lines to a temporary file next to file and renames
+// it into place, so file always holds either the previous complete content
+// or the new one. The runner rewrites its output after every phase; a plain
+// truncate-and-write would leave an empty or partial file if the process is
+// killed mid-write.
+//
+// A target that exists but is not a regular file (/dev/stdout, a FIFO, a
+// symlink) is written in place instead: renaming over it would replace the
+// device or the link itself.
+func WriteLinesAtomic(file string, lines []string) error {
+	if fi, err := os.Lstat(file); err == nil && !fi.Mode().IsRegular() {
+		f, err := os.OpenFile(file, os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			return err
+		}
+		if err := writeLines(f, lines); err != nil {
+			f.Close()
+			return err
+		}
+		return f.Close()
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(file), "."+filepath.Base(file)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	tmpName := tmp.Name()
+	fail := func(err error) error {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := writeLines(tmp, lines); err != nil {
+		return fail(err)
+	}
+	// CreateTemp makes the file 0600; the output used to be created with
+	// os.Create (0666 before umask), so keep it readable by other tools.
+	if err := tmp.Chmod(0o644); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, file); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
 
-	writer := bufio.NewWriter(f)
-	for _, line := range data {
-		if _, err := writer.WriteString(line + "\n"); err != nil {
+func writeLines(f *os.File, lines []string) error {
+	w := bufio.NewWriterSize(f, 256*1024)
+	for _, line := range lines {
+		if _, err := w.WriteString(line); err != nil {
+			return err
+		}
+		if err := w.WriteByte('\n'); err != nil {
 			return err
 		}
 	}
-
-	return writer.Flush()
+	return w.Flush()
 }
 
 func ExtractDomainsFromString(input string) []string {
@@ -185,13 +241,17 @@ func IsInformationalURL(raw string) bool {
 }
 
 // DedupKey identifies URLs that are the "same endpoint" for recon purposes:
-// same scheme, host, path, and the same SET of query parameter names --
-// values and parameter order are ignored. So /item?id=1 and /item?id=2
-// collapse to one entry, while /item?id=1 and /item?id=1&debug=true stay
-// separate (the second exposes an extra input worth testing). Ignoring the
-// query entirely, as before, threw away every parameter -- the single most
-// useful thing a URL list hands to the next stage (XSS, SQLi, SSRF, open
-// redirect testing all start from parameters).
+// same host, same path shape, and the same SET of query parameter names.
+//
+//   - Parameter values and order are ignored, so /item?id=1 and /item?id=2
+//     collapse to one entry, while /item?id=1 and /item?id=1&debug=true stay
+//     separate (the second exposes an extra input worth testing).
+//   - The scheme is ignored and so are the default ports (:80, :443): the
+//     http and https copies of a URL are one endpoint, not two. (URLSet keeps
+//     the https one as the representative.)
+//   - ID-like path segments -- purely numeric, a UUID, or a hex string of 16+
+//     characters -- are collapsed to "{id}", so /item/123 and /item/456 (or
+//     ten thousand of them from an archive) count once.
 func DedupKey(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -210,8 +270,21 @@ func DedupKey(raw string) string {
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
+	if p != "/" {
+		segs := strings.Split(p, "/")
+		for i, seg := range segs {
+			if isIDSegment(seg) {
+				segs[i] = "{id}"
+			}
+		}
+		p = strings.Join(segs, "/")
+	}
 
-	key := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + p
+	key := stripDefaultPort(strings.ToLower(u.Host), "") + p
+	// Only http and https are interchangeable; anything else keeps its scheme.
+	if sc := strings.ToLower(u.Scheme); sc != "" && sc != "http" && sc != "https" {
+		key = sc + "://" + key
+	}
 	if u.RawQuery != "" {
 		names := make([]string, 0, 4)
 		seen := make(map[string]struct{})
@@ -237,8 +310,55 @@ func DedupKey(raw string) string {
 	return key
 }
 
-// CanonicalURL lowercases scheme/host, drops the fragment and normalizes the
-// path, but -- unlike before -- keeps the query string intact.
+var uuidSegmentRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// isIDSegment reports whether a path segment is an identifier rather than a
+// name: all digits, a UUID, or 16+ hex characters (object IDs, hashes).
+func isIDSegment(seg string) bool {
+	if seg == "" {
+		return false
+	}
+	digits, hex := true, true
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		switch {
+		case c >= '0' && c <= '9':
+		case (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+			digits = false
+		default:
+			digits, hex = false, false
+		}
+		if !hex {
+			break
+		}
+	}
+	if digits {
+		return true
+	}
+	if hex && len(seg) >= 16 {
+		return true
+	}
+	return len(seg) == 36 && uuidSegmentRe.MatchString(seg)
+}
+
+// stripDefaultPort removes a default port from host[:port]. With scheme ""
+// both :80 and :443 are dropped (DedupKey ignores the scheme); otherwise only
+// the port that is the default for that scheme.
+func stripDefaultPort(host, scheme string) string {
+	switch scheme {
+	case "http":
+		return strings.TrimSuffix(host, ":80")
+	case "https":
+		return strings.TrimSuffix(host, ":443")
+	case "":
+		return strings.TrimSuffix(strings.TrimSuffix(host, ":80"), ":443")
+	}
+	return host
+}
+
+// CanonicalURL lowercases scheme/host, drops the fragment and the scheme's
+// default port and normalizes an empty path to "/", but keeps the query
+// string intact.
 func CanonicalURL(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -250,10 +370,77 @@ func CanonicalURL(raw string) string {
 	}
 	u.Fragment = ""
 	u.RawFragment = ""
-	u.Host = strings.ToLower(u.Host)
 	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = stripDefaultPort(strings.ToLower(u.Host), u.Scheme)
 	if u.Path == "" {
 		u.Path = "/"
 	}
 	return u.String()
+}
+
+// URLSet is the run's result set: URLs deduplicated by DedupKey, each key
+// represented by the first URL seen for it -- except that an https URL
+// replaces an http representative, since the two are the same endpoint and
+// https is the one worth handing to the next stage. Safe for concurrent use.
+type URLSet struct {
+	mu      sync.Mutex
+	byKey   map[string]string
+	version uint64
+}
+
+func NewURLSet() *URLSet { return &URLSet{byKey: make(map[string]string)} }
+
+// Add records raw and reports whether it was a new unique endpoint (an https
+// URL upgrading an existing http representative is not "new").
+func (s *URLSet) Add(raw string) bool {
+	key := DedupKey(raw)
+	if key == "" {
+		return false
+	}
+	rep := CanonicalURL(raw)
+	if rep == "" {
+		rep = strings.TrimSpace(raw)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, exists := s.byKey[key]
+	if !exists {
+		s.byKey[key] = rep
+		s.version++
+		return true
+	}
+	if strings.HasPrefix(rep, "https://") && !strings.HasPrefix(old, "https://") {
+		s.byKey[key] = rep
+		s.version++
+	}
+	return false
+}
+
+func (s *URLSet) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.byKey)
+}
+
+// Version changes every time the set's content does, so a periodic writer
+// can skip a snapshot that is already on disk.
+func (s *URLSet) Version() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.version
+}
+
+// Sorted returns the representatives in sorted order (stable and diffable
+// between runs) together with the Version they correspond to.
+func (s *URLSet) Sorted() ([]string, uint64) {
+	s.mu.Lock()
+	out := make([]string, 0, len(s.byKey))
+	for _, u := range s.byKey {
+		out = append(out, u)
+	}
+	v := s.version
+	s.mu.Unlock()
+	sort.Strings(out)
+	return out, v
 }
