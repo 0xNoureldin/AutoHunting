@@ -168,9 +168,3 @@ func GetSubdomains(domain string, timeout int) ([]string, error) {
 
 	return nil, fmt.Errorf("zone transfer failed for all nameservers")
 }
-
-//
-/*
-***REMOVED***
-
-*/

@@ -12,3 +12,28 @@
 /SubEnum/cmd/subenum/config.yaml
 /URLEnum/cmd/URLEnum/config.yaml
 /DomEnum/cmd/DomEnum/config.yaml
+
+# Target data: scan inputs and outputs of real programs must never be
+# committed (this repository is public). Keep them outside the repo, or in
+# these ignored locations.
+/SubEnum/cmd/subenum/*.txt
+/URLEnum/cmd/URLEnum/*.txt
+/URLEnum/pkg/active/*/*.txt
+/DomEnum/cmd/DomEnum/*.txt
+/dnsenum/cmd/dnsenum/*.txt
+/jsAnalyzer/cmd/*.txt
+/jsAnalyzer/cmd/*.json
+/jsAnalyzer/cmd/*.josn
+/vhosts/cmd/vhoster/*.txt
+/vhosts/cmd/vhoster/*.json
+/DockerScanner/cmd/dockerhunter/*.json
+/DockerScanner/cmd/dockerhunter/pingidentity-*
+/portScanner/*.txt
+/nuclei/*.json
+# oneClick run folders (<target>_<YYYYMMDD>_<HHMMSS>) wherever they land
+*_20[0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]/
+
+# Compiled binaries
+*.exe
+/asn2cidr/asnmap
+/bin/
