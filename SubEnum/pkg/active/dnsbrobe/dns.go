@@ -311,6 +311,15 @@ const (
 // dangling CNAMEs among them, and the candidates DNS can't decide on
 // because their zone has a wildcard record.
 func Probe(candidates []string, timeout int, concurrency int) *Report {
+	return ProbeStream(candidates, timeout, concurrency, nil)
+}
+
+// ProbeStream is Probe that also reports every alive candidate through
+// onAlive the moment it resolves (from the probing goroutines, so onAlive
+// must be safe for concurrent use). A caller that stores names as they
+// arrive keeps them when a long probe is interrupted; the returned Report
+// is the same as Probe's.
+func ProbeStream(candidates []string, timeout int, concurrency int, onAlive func(host string)) *Report {
 	rep := &Report{Alive: []string{}}
 	if len(candidates) == 0 {
 		return rep
@@ -354,11 +363,17 @@ func Probe(candidates []string, timeout int, concurrency int) *Report {
 				}
 				rep.Dangling[host] = target
 				mu.Unlock()
+				if onAlive != nil {
+					onAlive(host)
+				}
 			case len(result.Results) > 0:
 				logify.Infof("Discovered alive subdomain: %s", host)
 				mu.Lock()
 				states[i] = stateAlive
 				mu.Unlock()
+				if onAlive != nil {
+					onAlive(host)
+				}
 			case result.Wildcard:
 				mu.Lock()
 				rep.WildcardTotal++

@@ -50,10 +50,104 @@ type statsCollector struct {
 	mu      sync.Mutex
 	entries map[string]*SourceStat
 	order   []string
+
+	// pending counts, per source or method, the queries that were started
+	// and have not recorded their outcome yet; planned lists the methods
+	// this run is going to reach. Both only matter when the run is stopped
+	// early: see interrupted.
+	pending      map[string]*pendingOp
+	pendingOrder []string
+	planned      []pendingOp
+}
+
+type pendingOp struct {
+	name, typ string
+	n         int
 }
 
 func newStatsCollector() *statsCollector {
-	return &statsCollector{entries: map[string]*SourceStat{}}
+	return &statsCollector{entries: map[string]*SourceStat{}, pending: map[string]*pendingOp{}}
+}
+
+// begin notes that a query of name has started; the record call that
+// follows completes it.
+func (c *statsCollector) begin(name, typ string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p, ok := c.pending[name]
+	if !ok {
+		p = &pendingOp{name: name, typ: typ}
+		c.pending[name] = p
+		c.pendingOrder = append(c.pendingOrder, name)
+	}
+	p.n++
+}
+
+// plan announces a method this run will reach later, so a run that is
+// stopped before it gets there lists it as not reached instead of leaving
+// it out of the report.
+func (c *statsCollector) plan(name, typ string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.planned = append(c.planned, pendingOp{name: name, typ: typ})
+}
+
+const (
+	errStoppedEarly = "the run was stopped before this finished"
+	errNotReached   = "not reached: the run was stopped first"
+)
+
+// interrupted is finalize for a run that is being stopped: a source or
+// method that was still running is recorded as stopped (with whatever it
+// had already recorded for earlier queries), and what was planned but
+// never started as not reached. Without this a stopped run reports
+// nothing about exactly the sources that made it slow.
+func (c *statsCollector) interrupted() []*SourceStat {
+	c.mu.Lock()
+	stopped := map[string]struct{}{}
+	for _, name := range c.pendingOrder {
+		p := c.pending[name]
+		if p.n <= 0 {
+			continue
+		}
+		s := c.get(name, p.typ)
+		if s.Status == StatusSkipped {
+			continue
+		}
+		s.Queries += p.n
+		s.Failed += p.n
+		if s.Error == "" {
+			s.Error = errStoppedEarly
+		} else {
+			s.Error = truncate(errStoppedEarly+"; last error: "+s.Error, 260)
+		}
+		p.n = 0
+		stopped[name] = struct{}{}
+	}
+	for _, m := range c.planned {
+		if _, ok := c.entries[m.name]; ok {
+			continue
+		}
+		s := c.get(m.name, m.typ)
+		s.Error = errNotReached
+		stopped[m.name] = struct{}{}
+	}
+	c.planned = nil
+	c.mu.Unlock()
+
+	out := c.finalize()
+	for _, s := range out {
+		if _, ok := stopped[s.Source]; !ok || s.Status == StatusSkipped {
+			continue
+		}
+		// Never "ok" or "empty": it did not get to finish.
+		if s.Valid > 0 {
+			s.Status = StatusPartial
+		} else {
+			s.Status = StatusError
+		}
+	}
+	return out
 }
 
 func (c *statsCollector) get(name, typ string) *SourceStat {
@@ -71,6 +165,9 @@ func (c *statsCollector) record(name, typ string, raw, valid, added int, dur tim
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := c.get(name, typ)
+	if p, ok := c.pending[name]; ok && p.n > 0 {
+		p.n--
+	}
 	s.Queries++
 	s.Raw += raw
 	s.Valid += valid
@@ -185,7 +282,13 @@ func writeStatsFile(path string, entries []*SourceStat) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	// Atomic: a reader (or a kill during the write) sees the previous
+	// report or the new one, never half of one.
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func oneLine(s string) string {

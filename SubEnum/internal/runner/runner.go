@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"os/signal"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"subenum/pkg/active/alterx"
@@ -61,6 +65,40 @@ func Run(opts *Options) error {
 	// crash, a kill or a failing step never costs more than the step that
 	// was running.
 	out := newOutputWriter(opts.OutputFile, set)
+
+	// Steps this run will reach after the passive sources.
+	if opts.ActiveEnabled {
+		stats.plan("zonetransfer", "active")
+	}
+	if len(wordlist) > 0 {
+		stats.plan("bruteforce", "active")
+	}
+	if opts.Mutations {
+		stats.plan("mutations", "active")
+	}
+	if opts.Recursive {
+		stats.plan("recursive-passive", "passive")
+		stats.plan("recursive-bruteforce", "active")
+	}
+
+	// Ctrl+C or a caller's time limit (SIGTERM): write the names and the
+	// per-source counts gathered so far, then exit.
+	sigc := make(chan os.Signal, 1)
+	signal.Notify(sigc, os.Interrupt, syscall.SIGTERM)
+	sigDone := make(chan struct{})
+	defer func() {
+		signal.Stop(sigc)
+		close(sigDone)
+	}()
+	go func() {
+		select {
+		case <-sigDone:
+		case sig := <-sigc:
+			logify.Errorf("Stopped (%s): writing the results and per-source counts gathered so far", sig)
+			writeInterrupted(out, stats, opts)
+			os.Exit(ExitInterrupted)
+		}
+	}()
 
 	for _, q := range queries {
 		logify.Infof("Starting passive enumeration for: %s", q)
@@ -134,6 +172,24 @@ func Run(opts *Options) error {
 	}
 
 	return runErr
+}
+
+// ExitInterrupted is the exit code of a run stopped by a signal.
+const ExitInterrupted = 130
+
+// writeInterrupted writes what a stopped run has: the names found so far
+// and the per-source counts (see statsCollector.interrupted).
+func writeInterrupted(out *outputWriter, stats *statsCollector, opts *Options) {
+	if err := out.flush(); err != nil {
+		logify.Errorf("Error writing output file %s: %s", opts.OutputFile, redactErr(err))
+	}
+	entries := stats.interrupted()
+	logSummary(entries)
+	if opts.StatsFile != "" {
+		if err := writeStatsFile(opts.StatsFile, entries); err != nil {
+			logify.Errorf("Could not write stats file %s: %s", opts.StatsFile, redactErr(err))
+		}
+	}
 }
 
 /* ---------------- Helpers ---------------- */
@@ -560,6 +616,9 @@ func runPassive(q string, srcs []scraper.Source, client *http.Client, opts *Opti
 		return 0
 	}
 
+	for _, src := range srcs {
+		stats.begin(src.Name(), "passive")
+	}
 	return querySources(root, root, srcs, client, opts, set, true, func(o sourceOutcome) {
 		name := o.src.Name()
 		stats.record(name, "passive", o.raw, len(o.names), o.added, o.dur, o.err)
@@ -575,6 +634,7 @@ func runPassive(q string, srcs []scraper.Source, client *http.Client, opts *Opti
 // single pass (see zonetransfer.Transfer).
 func runZoneTransfer(q string, opts *Options, set *domainSet, stats *statsCollector) int {
 	start := time.Now()
+	stats.begin("zonetransfer", "active")
 	res, err := transferZone(q, opts.Timeout)
 	if err != nil {
 		stats.record("zonetransfer", "active", 0, 0, 0, time.Since(start), err)
@@ -640,14 +700,17 @@ type probeOutcome struct {
 // too; that part is recorded as the "wildcard-http" method.
 func probeCandidates(candidates []string, opts *Options, set *domainSet, stats *statsCollector) probeOutcome {
 	var o probeOutcome
-	rep := dnsprobe.Probe(candidates, dnsProbeTimeout(opts), opts.Concurrency)
+	// Names go into the set as they resolve, not when the whole probe is
+	// done: a brute-force that is stopped after hours keeps what it found.
+	var added atomic.Int64
+	rep := dnsprobe.ProbeStream(candidates, dnsProbeTimeout(opts), opts.Concurrency, func(host string) {
+		if set.Add(host) {
+			added.Add(1)
+		}
+	})
 	o.resolved = len(rep.Alive)
 	o.dangling = len(rep.Dangling)
-	for _, s := range rep.Alive {
-		if set.Add(s) {
-			o.added++
-		}
-	}
+	o.added = int(added.Load())
 
 	if len(rep.Wildcard) == 0 {
 		return o
@@ -681,6 +744,7 @@ func runWordlistBruteForce(q string, wordlist []string, opts *Options, set *doma
 	}
 
 	logify.Infof("Starting DNS brute-force for %s: %d candidate(s)", q, len(candidates))
+	stats.begin("bruteforce", "active")
 	o := probeCandidates(candidates, opts, set, stats)
 	stats.record("bruteforce", "active", len(candidates), o.resolved, o.added, time.Since(start), nil)
 
@@ -704,6 +768,7 @@ func generateMutations(subdomains []string, opts *Options) (out []string, err er
 // run, which keeps (and writes) what the earlier steps found.
 func runActive(uniqueSubdomains []string, opts *Options, set *domainSet, stats *statsCollector) int {
 	start := time.Now()
+	stats.begin("mutations", "active")
 	logify.Infof("Starting active enumeration for %d subdomain(s)", len(uniqueSubdomains))
 
 	mutationSubs, err := generateMutations(uniqueSubdomains, opts)

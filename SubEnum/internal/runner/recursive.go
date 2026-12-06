@@ -268,6 +268,7 @@ func runRecursive(roots, wordlist []string, srcs []scraper.Source, client *http.
 // names that lie under it. One "recursive-passive" stats record per parent.
 func runRecursivePassive(parent string, keyless []scraper.Source, client *http.Client, opts *Options, set *domainSet, stats *statsCollector) int {
 	start := time.Now()
+	stats.begin("recursive-passive", "passive")
 	var (
 		mu      sync.Mutex
 		raw     int
@@ -314,6 +315,7 @@ func runRecursivePassive(parent string, keyless []scraper.Source, client *http.C
 // parent.
 func runRecursiveBruteForce(parent string, words []string, opts *Options, set *domainSet, stats *statsCollector) int {
 	start := time.Now()
+	stats.begin("recursive-bruteforce", "active")
 	seen := make(map[string]struct{}, len(words))
 	candidates := make([]string, 0, len(words))
 	for _, w := range words {
