@@ -5,6 +5,12 @@ import "regexp"
 // RE2 (Go regexp) does NOT support lookbehind/lookahead.
 // So patterns must avoid (?<=...), (?<!...), etc.
 
+// paramName is the shape of a parameter name (see validParamName).
+const paramName = `[A-Za-z_][A-Za-z0-9_\-\[\]\.]{0,63}`
+
+// urlTail is what may follow the path in a URL: a query and/or a fragment.
+const urlTail = `(?:\?[^"'<>\\^|` + "`" + `]*)?(?:#[^"'<>\\^|` + "`" + `]*)?`
+
 var (
 	// SubdomainRegex matches domains/subdomains appearing in text.
 	SubdomainRegex = regexp.MustCompile(
@@ -29,62 +35,93 @@ var (
 			`)\b`,
 	)
 
-	// EndpointRegex matches:
-	// - http(s)/ws(s) URLs
-	// - scheme-relative //example.com/...
-	// - common absolute API paths like "/api/...", "/v1/...", "/graphql", etc.
+	// ---- endpoints (see endpoints.go) ------------------------------------
 	//
-	// IMPORTANT: No lookbehind. For path endpoints we use a "left boundary"
-	// group: (^|[^A-Za-z0-9_]) then the path. When extracting, take submatch[2].
-	EndpointRegex = regexp.MustCompile(
-		`(?i)(?:` +
-			// Full URLs
-			`\b(?:https?|wss?)://` +
-			`[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?` +
-			`(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*` +
-			`(?::\d{2,5})?` +
-			`(?:/[^\s"'<>)]*)?` +
-			`|` +
-			// Scheme-relative URLs
-			`\b//` +
-			`[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?` +
-			`(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*` +
-			`(?::\d{2,5})?` +
-			`(?:/[^\s"'<>)]*)?` +
-			`|` +
-			// Common API-like absolute paths (capture group 2)
-			`(^|[^a-z0-9_])` +
-			`(` +
-			`/(?:api|apis|v\d+|graphql|rest|rpc|oauth2?|auth|login|logout|token|sessions?)` +
-			`(?:/[a-z0-9._~!$&'()*+,;=:@%-]+)*` +
-			`)` +
-			`)`,
+	// Endpoints are read LinkFinder-style from string literals: a literal is
+	// an endpoint when the WHOLE literal has one of the shapes below. The
+	// literals come from the lexer in lexer.go, so the values never carry
+	// their quotes and "${...}" in a template literal is already "{var}".
+
+	// EndpointURLRegex: absolute http(s)/ws(s) URL, userinfo included.
+	EndpointURLRegex = regexp.MustCompile(`^(?i:https?|wss?)://[A-Za-z0-9{\[][^\s"'<>\\^|` + "`" + `]*$`)
+
+	// EndpointProtoRelRegex: protocol-relative URL (//host.tld/path).
+	EndpointProtoRelRegex = regexp.MustCompile(`^//[A-Za-z0-9{][A-Za-z0-9.\-{}]*(?::[0-9]{1,5})?(?:/[^\s"'<>\\^|?#` + "`" + `]*)?` + urlTail + `$`)
+
+	// EndpointAbsPathRegex: absolute path (/a/b, /users/:id, /v1/{var}?x=1).
+	EndpointAbsPathRegex = regexp.MustCompile(`^/[A-Za-z0-9_\-.~%{:@!$][A-Za-z0-9_\-.~%{}:@!+=*$/]*` + urlTail + `$`)
+
+	// EndpointRelPathRegex: relative path (api/users, ../x.php, v2/items.json,
+	// data.json). Whether it is kept depends on the checks in endpoints.go:
+	// it needs a slash or a known extension.
+	EndpointRelPathRegex = regexp.MustCompile(`^(?:\.{1,2}/)*[A-Za-z0-9_\-{][A-Za-z0-9_\-.~%{}@$]*(?:/[A-Za-z0-9_\-.~%{}:@!+=*$]*)*` + urlTail + `$`)
+
+	// EndpointURLInTextRegex finds absolute URLs anywhere in the text
+	// (comments, longer strings); the match is cleaned by cleanEndpointURL.
+	EndpointURLInTextRegex = regexp.MustCompile(`(?i)\b(?:https?|wss?)://[^\s"'<>\\^|` + "`" + `]+`)
+
+	// ---- parameters (see params.go) --------------------------------------
+
+	// QueryParamRegex: a parameter name in a query string ("?id=5&sort=asc").
+	QueryParamRegex = regexp.MustCompile(`[?&](` + paramName + `)=`)
+
+	// FormEncodedRegex: a literal that is a whole form-encoded body ("a=1&b=2").
+	FormEncodedRegex = regexp.MustCompile(`^` + paramName + `=[^&=\s]*(?:&` + paramName + `=[^&=\s]*)+$`)
+
+	// RequestObjectRegex ends on the "{" of an object literal passed as
+	// request data: params:/data:/body: ..., JSON.stringify({, new
+	// URLSearchParams({, qs.stringify({, $.param({, .send({.
+	RequestObjectRegex = regexp.MustCompile(
+		`(?:` +
+			`\b(?:params|data|body|query|form|json|qs|searchParams|queryParams|formData|variables|payload)["']?\s*:\s*(?:JSON\.stringify\(\s*)?` +
+			`|\bJSON\.stringify\(\s*` +
+			`|\bnew\s+URLSearchParams\(\s*` +
+			`|\b(?:qs|Qs|querystring|queryString)\.stringify\(\s*` +
+			`|\$\.param\(\s*` +
+			`|\.send\(\s*(?:JSON\.stringify\(\s*)?` +
+			`)\{`,
 	)
 
-	// ParameterRegex matches query parameters and code/config style key-value.
-	ParameterRegex = regexp.MustCompile(
-		`(?i)(?:` +
-			`[?&]([a-z_][a-z0-9_.-]{0,127})=([^&#\s"'<>]*)` +
-			`|` +
-			`\b([a-z_][a-z0-9_.-]{0,127})\s*(?:=|:)\s*(?:` +
-			`"([^"\r\n]{0,500})"` +
-			`|'([^'\r\n]{0,500})'` +
-			`|([^\s,;}\]\r\n]{1,500})` +
-			`)` +
-			`)`,
+	// RequestCallRegex ends after the "(" of a call whose second argument is
+	// the request body: axios.post(url, {...}), $.post(url, {...}).
+	RequestCallRegex = regexp.MustCompile(`\.(?:post|put|patch)\(`)
+
+	// AppendParamRegex: FormData/URLSearchParams .append("name", value).
+	AppendParamRegex = regexp.MustCompile(`\.append\(\s*["'` + "`" + `](` + paramName + `)["'` + "`" + `]\s*,`)
+
+	// SearchParamCallRegex: .get("name") / .set("name", ...) and friends on
+	// something that is recognisably a search-params or form-data object.
+	SearchParamCallRegex = regexp.MustCompile(
+		`(?:` +
+			`\b[\w$]*(?:[pP]arams|[pP]aramMap|[fF]ormData|[qQ]uery)` +
+			`|\b(?:URLSearchParams|FormData)\((?:[^()]|\([^()]*\))*\)` +
+			`)\s*\.\s*(?:get|getAll|has|set|append|delete)\(\s*["'` + "`" + `](` + paramName + `)["'` + "`" + `]`,
 	)
 
-	// NodeModulesRegex matches node_modules paths (POSIX + Windows).
+	// SearchParamVarRegex: a variable that holds search params / form data.
+	SearchParamVarRegex = regexp.MustCompile(
+		`([A-Za-z_$][\w$]*)\s*=\s*(?:new\s+(?:URLSearchParams|FormData)\b|[\w$.]+\.searchParams\b)`,
+	)
+
+	// MethodCallRegex: <ident>.get("name") etc.; used with SearchParamVarRegex.
+	MethodCallRegex = regexp.MustCompile(
+		`(?:^|[^\w$.])([A-Za-z_$][\w$]*)\.(?:get|getAll|has|set|append|delete)\(\s*["'` + "`" + `](` + paramName + `)["'` + "`" + `]`,
+	)
+
+	// HTMLNameRegex: name="..." of a form control in an HTML string. The
+	// quotes may be escaped (the HTML sits inside a JS string).
+	HTMLNameRegex = regexp.MustCompile(
+		`(?i)<(?:input|select|textarea|button)\b[^<>]{0,400}?[\s"']name\s*=\s*(?:\\*["'])?(` + paramName + `)(?:\\*["']|[\s>/])`,
+	)
+
+	// ---- npm (see npm.go) -------------------------------------------------
+
+	// NodeModulesRegex captures the package name (group 1: "name" or
+	// "@scope/name") that follows node_modules in POSIX, Windows (also
+	// JS-escaped "\\") and URL-encoded paths, e.g.
+	// "webpack:///./node_modules/@babel/runtime/helpers/esm/extends.js".
 	NodeModulesRegex = regexp.MustCompile(
-		`(?i)(?:^|[\s"'(=,:])(?:` +
-			`(?:[a-z]:\\(?:[^\\\r\n]+\\)*)?node_modules\\[^ \r\n"'()<>]+` +
-			`|` +
-			`(?:\./|\../|/)?node_modules/[^ \r\n"'()<>]+` +
-			`)(?:$|[\s"')\],;<>])`,
-	)
-
-	// PackageNameRegex matches npm package names (scoped or unscoped).
-	PackageNameRegex = regexp.MustCompile(
-		`(?i)\b(?:@([a-z0-9][a-z0-9-._]{0,50})/)?([a-z0-9][a-z0-9-._]{0,213})\b`,
+		`node_modules(?:[/\\]+|%2[fF])` +
+			`((?:@[A-Za-z0-9][A-Za-z0-9._~-]*(?:[/\\]+|%2[fF]))?[A-Za-z0-9][A-Za-z0-9._~-]*)`,
 	)
 )

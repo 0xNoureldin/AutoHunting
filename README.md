@@ -87,10 +87,11 @@ Helps discover hidden functionality and vulnerabilities.
 ---
 
 ### 🧠 jsAnalyzer
-Analyzes JavaScript files to extract:
-- Endpoints
-- Secrets
-- Hidden functionality
+Analyzes JavaScript files and source maps to extract:
+- Secrets (with the code around them, optionally verified)
+- Endpoints and parameter names
+- Cloud buckets, subdomains and npm package names
+- Original sources from source maps, and archived copies of deleted files
 
 ---
 
@@ -156,19 +157,16 @@ Performs WHOIS lookups to gather:
 ---
 
 ### ⚡ oneClick
-The pipeline that ties every tool above together into one command. It isn't a recon engine of
-its own -- it's an orchestrator that runs the other standalone tools in this repo as
-subprocesses, one after another against the same target, feeding each stage's output into the
-next: **SubEnum → (vhosts) → DNS → takeover check → 403 → (portScanner) → HTTP probe →
-URLEnum → jsAnalyzer → URL intel**. Give it a domain (or a file of domains) and it enumerates
-subdomains, optionally discovers virtual hosts and scans ports, resolves everything, flags
-subdomain-takeover candidates, fingerprints every live web service, enumerates URLs (archives,
-urlscan, OTX, VirusTotal, robots.txt, sitemap.xml, crawling), analyzes every `.js` file
-(secrets, endpoints, buckets, npm packages, hidden subdomains) and sorts URLs into
-parameter / vulnerability-class / sensitive-file lists -- logging how many results every
-source produced, and checkpointing progress after every stage so an interrupted run can be
-resumed exactly where it left off. `oneclick -d example.com -full` runs everything. See [Module Usage Details](#-module-usage-details) below for the
-full pipeline walkthrough and every flag.
+The pipeline that ties the tools above together into one command:
+**subdomains → address ranges → DNS → ports → HTTP probe → takeover check → vhosts / origin
+servers → API discovery → URLs → JS analysis → follow-up rounds → bucket / npm checks → URL
+intel → report**. SubEnum, URLEnum, jsAnalyzer and vhoster do the heavy enumeration; DNS, port
+discovery, HTTP probing and the analysis run inside oneClick on one shared model of the target,
+so every stage builds on the previous ones, hosts discovered late are processed too, and an
+interrupted run resumes where it stopped. Every request to the target follows one policy (rate
+limit, extra headers, proxy, exclusions), every source reports how many results it produced,
+and the result is an HTML report plus a JSON inventory. `oneclick -d example.com -full` runs
+everything. See [Module Usage Details](#-module-usage-details) below.
 
 ---
 
@@ -231,38 +229,51 @@ go run ./main.go -h
 Enumerates subdomains. In `SubEnum/cmd/subenum`:
 ```bash
 go run . -h
-go run . -active -c 10 -i domains.txt -o subs.txt                        # zone transfer
-go run . -mutations -c 20 -i domains.txt -o subs.txt -e -max-mutations-size 50 # permutation guessing
-go run . -w wordlist.txt -i domains.txt -o subs.txt                      # DNS brute-force fuzzing
+go run . -i domains.txt -o subs.txt -stats stats.json                    # passive sources
+go run . -active -c 10 -i domains.txt -o subs.txt                        # + zone transfer
+go run . -mutations -c 20 -i domains.txt -o subs.txt                     # + permutation guessing
+go run . -w wordlist.txt -i domains.txt -o subs.txt                      # + DNS brute-force
+go run . -recursive -w wordlist.txt -i domains.txt -o subs.txt           # + enumerate below found subdomains
 ```
-`-active` (zone transfer), `-mutations` (alterx permutation-based guessing, e.g. `dev-api`
-from a known `api`), and `-w <wordlist>` (DNS brute-force: each candidate is
-`word + "." + domain`, concurrently DNS-probed for a live record) are three independent
-techniques — each off by default, combine any of them freely.
+`-active` (zone transfer against every name server), `-mutations` (alterx permutations),
+`-w <wordlist>` (DNS brute-force) and `-recursive` (passive sources and brute-force again below
+the subdomains that were found; `-recursive-words`, `-recursive-max` bound it) are independent
+and combine freely. Things worth knowing:
+- **Wildcard zones.** A name that only matches the zone's wildcard is not thrown away: it is
+  requested over HTTP next to random sibling names and kept when the server answers it
+  differently. Dangling aliases (NXDOMAIN with a CNAME) are kept too -- they are the takeover
+  candidates.
+- **Results are written as the run goes** (`-o` is rewritten atomically after every step), so an
+  interrupted run keeps what it found. The exit code is 1 only for a fatal problem (unreadable
+  input/wordlist/config); a failed source is recorded in `-stats` and the run continues.
+- **API keys** go in `config.yaml` next to the binary's source (template:
+  `config.example.yaml`), or in the directory named by the `F` environment variable. Key values
+  are removed from every log line, error and the stats file. Requests to the sources verify TLS
+  certificates (`SUBENUM_INSECURE_TLS=1` turns that off).
 
-### vhost (virtual host enumeration)
-In `vhosts/cmd/vhoster`, two modes depending on whether `-ips` is given:
+### vhost (virtual host and origin discovery)
+In `vhosts/cmd/vhoster`, two modes depending on whether `-targets` (alias `-ips`) is given:
 ```bash
 # Mode 1: group known hosts by the IP(s) they resolve to
 go run . -hosts subs.txt -output vhostedSubs
 
-# Mode 2: vhost fuzzing -- find hosts with NO DNS record at all, by sending each
-# candidate as the Host header to a fixed target and diffing the response against
-# a baseline (the same effect as pinning the domain to an IP in /etc/hosts and
-# fuzzing the Host header, e.g. `gobuster vhost`, without touching system DNS config)
-go run . -hosts candidates.txt -ips targets.txt -output vhostResults -concurrency 10
+# Mode 2: ask chosen addresses for names -- finds hosts with NO DNS record, and origin
+# servers that answer for names that are publicly served through a CDN
+go run . -hosts candidates.txt -targets targets.txt -output vhostResults -concurrency 10
 ```
-`-ips` accepts a domain name as well as a literal IP -- either way, every candidate in
-`-hosts` is requested against that same connection target with only the `Host` header
-changed. `candidates.txt` needs full hostnames (e.g. `admin.example.com`), not bare words;
-oneClick's `-vhost` (below) builds this file for you from a subdomain wordlist. In fuzzing
-mode, a candidate that comes back 403 Forbidden is recorded separately -- alongside
-`-output`'s normal results, as `<output>_403.json` (e.g. `vhostResults_403.json`) -- when its
-403 is genuinely distinct from what an unrecognized host gets right now (confirmed the same
-way a hit is: against a live control probe), since a 403 usually means the host exists and is
-just being gated rather than that it doesn't exist at all. A target whose default response is
-itself a generic 403 for every unrecognized `Host` (or one hit by a WAF/rate limit mid-scan)
-would otherwise turn the entire wordlist into "403s", which carries no signal.
+`targets.txt` has one target per line, optionally followed by the zones it should be asked
+about: `203.0.113.10 example.com,example.org`, `203.0.113.10:8443`, `https://203.0.113.10:8443`.
+`candidates.txt` holds full hostnames (`admin.example.com`); a candidate is only sent to targets
+of its zone. For every candidate the request goes to `scheme://<candidate>/` over a connection
+pinned to the target address, so the name is in the **TLS SNI as well as the Host header**
+(servers that route on SNI are invisible to Host-header-only fuzzing). A candidate is reported
+when its answer differs -- status, length beyond a tolerance, title or redirect target -- from
+what a random sibling name in the same zone gets *at that moment*, so a server that answers
+every unknown name the same way, or a WAF that starts blocking mid-scan, yields nothing.
+Outputs: `<output>.json` (target -> hosts), `<output>_403.json` (hosts with their own, distinct
+403) and `<output>_details.json` (base URL, status, length, title per hit). A target that fails
+30 times in a row is given up instead of stalling the run (`-target-concurrency` targets are
+scanned in parallel).
 
 ### portScanner
 Performs TCP (or UDP) port scanning:
@@ -274,346 +285,238 @@ go run . -host example.com -ports 80,443,8000-8100 -output-file ports.txt       
 `-ports` (comma-separated ports and/or ranges, e.g. `80,443,1000-2000`) takes precedence over
 `-all-ports` if both are given; with neither, it scans `Top100Ports`, the built-in list of the
 100 most commonly open ports.
+Open ports are appended to `-output-file` as they are found (Ctrl+C keeps them). The scanner
+itself is the importable package `portScanner/scan` (`scan.Run(ctx, hosts, opts)`), which is
+what oneClick calls in-process.
 
 ### URLEnum (passive and active)
-Enumerates URLs from subdomains:
+Enumerates URLs. In `URLEnum/cmd/URLEnum`:
 ```bash
-go run . -i subs.txt -o urls1.txt -pc 20 -ac 50 -timeout 400 -subs -active
-go run . -i subs.txt -o urls1.txt -subs -w wordlist.txt   # path/content fuzzing
+go run . -i subs.txt -subs -o urls.txt -pc 20 -ac 50 -timeout 400 -active      # passive + crawl + headless
+go run . -i subs.txt -subs -o urls.txt -w wordlist.txt                          # + path fuzzing
+go run . -i subs.txt -subs -o urls.txt -scope roots.txt -seeds live.txt -stats stats.json -meta meta.jsonl
+go run . -seeds live.txt -scope roots.txt -no-passive -active -o urls.txt       # active methods only, given seeds
 ```
-Notes:
-1. The `commoncrawl` source does not work in Codespaces; to use outside Codespaces remove the API key requirement in `commoncrawl.go` (`RequireAPIKey` should return `false`).
-2. Specify a reasonable timeout for headless browser enumeration.
-3. Increasing concurrency can reduce accuracy.
-4. Passive enumeration takes ~2–3 minutes; active enumeration may take up to an hour.
-5. Non‑script files (e.g., SVG, JPEG) are ignored automatically.
-6. The tool returns unique URLs by default.
-7. `-w <wordlist>` fuzzes each active seed with the wordlist as paths (one request per path,
-   concurrently), reporting the ones whose response differs from a captured baseline. It
-   runs independently of `-active` and can be combined with it.
+- **Passive sources**: Wayback Machine (paged with the resume key, so large sites are not cut
+  off), Common Crawl (the four most recent indexes), urlscan, AlienVault OTX, VirusTotal.
+  `-meta <file>` saves the capture timestamp, status and MIME type per archived URL.
+- **Always on for live hosts**: `robots.txt` and sitemaps (nested indexes included).
+- **`-active`**: a crawler (stays on the seed host, records every in-scope link and every
+  form as `action?field=&field=`; forms are never submitted) and a headless browser (one
+  browser, one tab per seed: every request the page makes is captured, POST bodies become
+  `url?name=&name=`).
+- **`-w <wordlist>`**: path fuzzing with a baseline per path shape (plain, dotfile, trailing
+  slash, extension) and a live control request for every hit; it stops on a run of 429/503
+  instead of hammering a host that is rate-limiting.
+- **`-scope <file>`** (root domains) limits every source and method; **`-seeds <file>`** takes
+  live base URLs (`http://host:8080`) from the caller instead of probing; **`-no-passive`** skips
+  the archives.
+- Results are written to `-o` as the run goes (atomic rewrite after every phase), URLs are
+  de-duplicated across scheme and across numeric/UUID path segments, and the exit code is 1 on
+  a fatal error. API keys never appear in logs or the stats file.
+- Passive enumeration takes a few minutes; active enumeration can take much longer -- give
+  headless browsing a reasonable `-timeout`.
 
 ### JSAnalyzer
-Analyzes JavaScript files and extracts secrets:
+Analyzes JavaScript files (`.js`, `.mjs`, `.cjs`) and source maps (`.map`): secrets, endpoints,
+parameter names, cloud buckets, subdomains and npm package names.
 ```bash
-go run . -i js.txt -o output.json -timeout 600 -c 10 -only secrets
+go run . -i js.txt -o output.json -c 10 -timeout 60 -archive -sourcemaps
 ```
-With `-only secrets` (secrets and nothing else), the output is grouped by secret instead of
-by URL: each distinct `(pattern, value)` appears once, with a `urls` array listing every file
-it was found in, and files with no secret are left out entirely — so a key repeated across
-many bundled/minified files shows up as one entry, not one per file. Any other combination of
-`-subdomains`/`-cloud`/`-endpoints`/`-params`/`-npm`/`-secrets` keeps the original one-entry-
-per-URL shape (`secret_matches` included per URL, alongside whatever else was found there).
+| flag | meaning |
+|---|---|
+| `-i <file>` | URLs to analyze, one per line (see `jsAnalyzer/GetJSOnlyCMD.txt` for a filter) |
+| `-o <file>` | results (JSON). Written while running (every 100 URLs or 60s) and replaced atomically, so an interrupt keeps what was done; `""` prints to stdout at the end |
+| `-only <list>` | any of `secrets,endpoints,params,cloud,subdomains,npm`; everything else is turned off |
+| `-archive` | when a file is gone from the live site, analyze its latest Wayback Machine copy |
+| `-sourcemaps` | fetch each file's source map and analyze the original sources inside it |
+| `-verify` | check found tokens of supported types with one read-only identity call each (GitHub, GitLab, Slack, Stripe, SendGrid, DigitalOcean, npm, Telegram, Hugging Face). This *uses* the token: only where the program allows it |
+| `-patterns <file>` | extra secret signatures (YAML, same format as `runner/patterns/regexes.yaml`) |
+| `-c`, `-timeout` | concurrent workers; per-request timeout in seconds |
+
+Minified code is beautified before it is scanned, so every secret comes with the code around it
+(`context`), its `line`, where it was found (`source`: `live`, `archive` or `sourcemap`, plus
+`file` for source-map matches) and, when `-verify` ran, `verified` (`valid`, `invalid`,
+`error`). JWTs are decoded (`details`). Secret signatures are the built-in ones plus the
+signature file shared with GithubScanner.
+
+Output: one entry per URL (`url`, `subdomains`, `endpoints`, `parameters`, `cloud_buckets`,
+`npm_packages`, `source_files`, `secret_matches`). With `-only secrets` the output is grouped
+by secret instead: each distinct `(pattern, value)` appears once with a `urls` array of every
+file it was found in, and files without a secret are left out.
+
+Requests to the target follow the [traffic policy](#target-traffic-policy-all-tools) below.
+
+### Target traffic policy (all tools)
+Every request a tool sends **to the target** goes through one shared layer (`netx`), configured
+with environment variables. oneClick sets them from its flags; set them yourself when running
+a tool on its own:
+
+| variable | effect |
+|---|---|
+| `AUTOHUNTING_RATE` | maximum requests per second per host |
+| `AUTOHUNTING_HEADERS` | extra request headers, one `Name: value` per line (e.g. `X-Bug-Bounty: handle`) |
+| `AUTOHUNTING_UA` | User-Agent (default: a current browser's -- Go's own is blocked by many WAFs) |
+| `AUTOHUNTING_PROXY` | `http://`, `https://` or `socks5://` proxy, e.g. Burp |
+| `AUTOHUNTING_EXCLUDE` | file of out-of-scope hosts, `*.wildcards`, IPs and CIDRs: nothing is sent to them |
+| `AUTOHUNTING_RESOLVE` | file of `host ip` lines: connect to `ip` for `host` (reaches vhosts that have no DNS record) |
+
+Requests to third-party APIs (passive sources, registries) do not use this layer: they keep
+certificate verification on and never receive the target headers.
+
 ### oneClick (one command recon pipeline)
-Runs the whole recon process -- subdomain enumeration, vhost discovery, DNS resolution,
-subdomain takeover checks, 403 detection, port scanning, HTTP probing, URL enumeration, JS
-analysis and URL intelligence -- back to back with a single command, and reports how many
-results every single source and method produced so a silently broken source can't go
-unnoticed.
+Runs the whole recon process with a single command, builds every stage on what the previous
+ones learned, and reports how many results every source and method produced, so a silently
+broken source can't go unnoticed.
 
 **One click, nothing missed:**
 ```bash
 oneclick -d example.com -full
 ```
-`-full` (alias `-all`) turns on every discovery technique: `-active -mutations -fuzz-subs
--fuzz-urls -vhost -port-scan`. Each can still be tuned with its own flag (`-ports`, `-sw`/`-uw`,
-`-t`/`-ut`, `-c`...). Without `-full`, the default run is fast and passive-first, but the
-cheap, high-value stages below always run.
+`-full` (alias `-all`) turns on every discovery technique: `-active -mutations -recursive
+-fuzz-subs -fuzz-urls -vhost -port-scan`. Each can still be tuned with its own flag. Without
+`-full` the run is fast and passive-first, and everything listed under "always on" below still
+runs. A polite, program-compliant full run looks like this:
+```bash
+oneclick -d example.com -full -rate 10 -H "X-Bug-Bounty: yourhandle" -exclude out-of-scope.txt
+```
 
-**API keys -- configure once.** 44 of SubEnum's sources need a key (most have a free tier).
-Copy the entries you have from `SubEnum/cmd/subenum/config.example.yaml` into
-`SubEnum/cmd/subenum/config.yaml`. oneClick points URLEnum at that same file, so its
-VirusTotal / AlienVault OTX / urlscan sources use the same keys (URLEnum's own
-`URLEnum/cmd/URLEnum/config.yaml` still works and wins if both have a key). Placeholder
-values from the template (`YOUR_KEY`, `API_ID:API_SECRET`...) are ignored, never sent.
+**Install once, run from any folder.** From the repo root:
+```bash
+go install ./oneClick/cmd/oneclick
+```
+This puts an `oneclick` binary in Go's bin directory (`$(go env GOPATH)/bin`; make sure it is on
+your `PATH`). Results land in `./<target>_<timestamp>/` inside the folder you run it from. The
+sub-tools are compiled once into `<repo>/bin` on first use and reused; set `AUTOHUNTING_HOME`
+if you move the clone, or `AUTOHUNTING_BIN` to run from prebuilt binaries without Go installed.
+Without installing, `go run . <flags>` from `oneClick/cmd/oneclick` works the same.
 
-**Results per source (`source_stats.txt`).** Every passive source and every active method
-(zone transfer, brute-force, permutations, vhost, DNS, takeover check, 403 probe, port scan,
-HTTP probe, robots.txt, sitemap.xml, crawl, headless, fuzzing, JS analysis, URL intel)
-reports:
+**API keys -- configure once.** Copy the entries you have from
+`SubEnum/cmd/subenum/config.example.yaml` into `SubEnum/cmd/subenum/config.yaml` (not tracked by
+git). URLEnum reads the same file. Key values are removed from logs, error messages and the
+stats report. `GITHUB_TOKEN` (for `-github-org`) and `ONECLICK_NOTIFY_URL` (for notifications)
+come from the environment and are never written to the run directory.
+
+#### How it works
+SubEnum, URLEnum, jsAnalyzer and vhoster are run as separate programs (with a per-stage time
+limit: a tool that hangs is stopped and the run continues with what it wrote). DNS, port
+discovery, HTTP probing, the takeover check and all analysis run inside oneClick itself, on one
+shared model of the target that is saved under `state/` as it grows. Consequences:
+
+- **Nothing found late is left behind.** A host that first shows up in a URL, a JS file, a TLS
+  certificate, a CSP header, a redirect or an address range goes through DNS, the port sweep,
+  the HTTP probe, URL enumeration and JS analysis in a follow-up round (`-rounds`, default 2).
+  What is still unprocessed when the rounds run out is listed in `unprocessed_hosts.txt`.
+- **Resume continues, it does not restart.** `oneclick -resume <dir>` restores the settings,
+  skips finished stages and carries on with the hosts, ports and JS files not covered yet. A
+  stage whose tool failed is *not* marked done and runs again. Ctrl+C stops the running tool
+  (and its headless browser), saves, and prints the resume command.
+- **Scope is enforced everywhere.** The targets given with `-d`/`-f` are the scope: nothing
+  outside them or their subdomains is resolved, probed or crawled. `-exclude` removes hosts,
+  wildcards, IPs or CIDRs from it for every tool.
+- **One traffic policy.** `-rate`, `-H`, `-ua`, `-proxy` and `-exclude` apply to every request
+  any tool sends to the target (HTTP clients, the headless browser, port and vhost probes).
+  Requests to third-party APIs never carry the target headers.
+
+#### Pipeline
+| # | Stage | What it does | Main outputs |
+|---|---|---|---|
+| 1 | Subdomains | SubEnum: passive sources; with flags zone transfer, DNS brute-force, permutations, recursion below found subdomains. Wildcard zones are handled: names that only match the wildcard are kept when the web server answers them differently. | `subdomains.txt` |
+| 2 | Address ranges (`-asn`, `-cidr`) | Sweeps the target's own prefixes for web servers and collects the names on their certificates and PTR records. | `range_hosts.txt`, `range_prefixes.txt` |
+| 3 | DNS | A/AAAA with the full CNAME chain, CDN detection, NXDOMAIN vs SERVFAIL vs dangling alias; zone records (NS, SOA, MX, TXT, CAA, DMARC) and registration data. SPF addresses are added as the target's own servers. | `resolved.txt`, `ips.txt`, `cnames.txt`, `unresolved.txt`, `dns_records.txt`, `whois.txt` |
+| 4 | Ports | Always: a sweep of 29 common web ports per address (so `:8080`, `:8443`, `:9000`... are found). With `-port-scan`: top 100 / `-ports` / `-all-ports` on the target's own addresses; CDN addresses and tarpits are skipped. | `ports.txt`, `ports_by_ip.txt` (ports other than 80/443/8080/8443; every open web port is in `live_hosts.txt`) |
+| 5 | HTTP probe | Every open web port of every host: status, title, server, technologies, redirect, certificate names, CSP hosts, favicon hash, body hash, `<script src>` URLs. Identical pages and shared favicons are grouped; generic WAF block pages are separated from real 403s. | `live_hosts.txt`, `http_probe.txt/.json`, `403.txt`, `403_generic.txt`, `favicons.txt`, `page_clusters.txt`, `tls_related_names.txt` |
+| 6 | Takeover check | Every hop of every CNAME chain against the can-i-take-over-xyz fingerprints (refreshed weekly, built-in fallback): unclaimed-service pages, dangling aliases, unregistered alias targets, broken NS delegations, NS/MX of the root domains. Also lists hosts that resolve to a cloud address where nothing answers. | `takeovers.txt`, `dangling_cnames.txt`, `no_web_service.txt` |
+| 7 | Vhosts / origins (`-vhost`) | Asks the target's **own** web servers (never a CDN's addresses) for names by Host header *and* SNI: wordlist names, stale names, and the names that sit behind a CDN. Finds hosts without a DNS record and origin servers that answer directly (CDN/WAF bypass, confirmed by comparing with the page served through the CDN). Found names are pinned to their address so every later stage can reach them. | `vhost_subdomains.txt`, `vhost_details.txt`, `vhost_403.txt`, `origin_ips.txt`, `resolve_overrides.txt` |
+| 8 | API discovery (`-active`) | OpenAPI/Swagger documents, doc pages, GraphQL (and introspection), OpenID configuration, WADL/WSDL, Spring actuators on every live service; endpoints and parameters are extracted from the documents. | `api_docs.txt/.json`, `api_endpoints.txt`, `api_methods.txt`, `api_params.txt`, `graphql.txt` |
+| 9 | URLs | URLEnum: Wayback Machine, Common Crawl, urlscan, OTX, VirusTotal, robots.txt, sitemaps on every live service (including non-standard ports); with `-active` crawling and a headless browser, with `-fuzz-urls` path fuzzing. | `urls.txt`, `urls_meta.jsonl` |
+| 10 | JS analysis | jsAnalyzer on every `.js/.mjs/.cjs` file and source map: secrets (with surrounding code), endpoints, parameters, cloud buckets, subdomains, npm packages; original sources recovered from source maps; archived copies of files that are gone. `-verify-secrets` checks keys against their API. | `secrets.json`, `js_endpoints.txt`, `js_params.txt`, `cloud_buckets.txt`, `npm_packages.txt`, `js_subdomains.txt`, `js_source_files.txt` |
+| 11 | Follow-up rounds | Resolves, probes, enumerates and analyzes everything stages 5-10 discovered, until nothing new appears. | `unprocessed_hosts.txt` |
+| 12 | Checks | Every bucket reference (from JS and CNAMEs) for public listing / public ACL / non-existence; every npm package name for being unclaimed on the public registry (dependency confusion). | `cloud_buckets_checked.txt`, `npm_unclaimed.txt` |
+| 13 | URL intel | Parameters, gf-style candidates per vulnerability class (by parameter name *and* value shape), sensitive files, documents. | `params.txt`, `urls_with_params.txt`, `gf/*.txt`, `sensitive_files.txt`, `documents.txt` |
+| 14 | Categories | Admin, dev/test and API hosts and URLs. | `admin.txt`, `dev.txt`, `api.txt` |
+| 15 | Extras | `-related` (other domains of the same owner: leads only, never tested), `-github-org` (secrets in public repositories), `-nuclei`, `-screenshots`. | `related_domains.txt`, `github_leaks.txt`, `nuclei_findings.txt`, `screenshots/` |
+| | Report | Everything on one page, the machine-readable inventory, the diff with a previous run, the notification. | `report.html`, `inventory.json/.jsonl`, `SUMMARY.txt`, `diff.txt/.json`, `source_stats.txt/.json` |
+
+Stages 3-6 and 9-14 always run. **Open `report.html` first**: findings sorted by priority
+(takeover leads, confirmed origin servers, open or unclaimed buckets, unclaimed npm packages,
+verified secrets, nuclei results), a filterable host table with tags and screenshots, the
+secrets, and the per-source statistics.
+
+#### Flags
+```text
+Targets and output
+  -d <domain[,domain]>   target domain(s) = the scope        -f <file>   file of domains
+  -o <dir>               output directory                    -resume <dir>  continue a run
+
+Discovery depth
+  -full                  everything below
+  -active                zone transfer, crawling, headless browser, API discovery
+  -mutations             permutation-based subdomain guessing
+  -recursive             enumerate again below found subdomains
+  -fuzz-subs / -sw <f>   DNS brute-force (downloaded wordlist, or your own)
+  -fuzz-urls / -uw <f>   path fuzzing (downloaded wordlist, or your own)
+  -vhost                 virtual hosts and origin servers   (-vhost-max-targets, default 25)
+  -port-scan             top 100 ports; -all-ports, -ports 1-1000,8443; -web-ports for the sweep
+  -asn AS64500 / -cidr 198.51.100.0/24   the target's own address space (-max-range-ips)
+  -rounds <n>            follow-up rounds (default 2)
+
+Target etiquette (every request to the target, from every tool)
+  -rate <n>              requests per second per host
+  -H "Name: value"       extra header, repeatable (the bug bounty header a program requires)
+  -ua <ua>               User-Agent (default: a current browser's)
+  -proxy <url>           http:// or socks5:// proxy, e.g. Burp (port scanning is skipped)
+  -exclude <file>        out-of-scope hosts, wildcards, IPs, CIDRs
+
+Optional integrations
+  -related               other domains of the same owner (DomEnum)
+  -github-org <org>      secrets in the org's public repositories (needs GITHUB_TOKEN)
+  -verify-secrets        check found keys against their own API (read-only calls)
+  -nuclei / -nuclei-args "<args>"   run nuclei on the live services (must be installed)
+  -screenshots           screenshot every live service (needs Chrome/Chromium)
+  -diff <previous run>   what is new since an earlier run
+  -notify <webhook>      digest to Slack/Discord/Mattermost/Google Chat (or ONECLICK_NOTIFY_URL)
+
+Performance and output
+  -c <n>                 concurrency (default 10)
+  -t / -ut <seconds>     request timeout / URL-enumeration timeout (60; 300 with deep flags)
+  -max-stage-time <dur>  stop a tool after this long and continue (default 6h, 0 = no limit)
+  -resolvers <ip,ip>     DNS servers to use
+  -live / -quiet-stages  stream the tools' output to the terminal / only banners and summaries
+```
+`oneclick -h` prints the full description of every flag.
+
+**Monitoring a target.** Run the same command on a schedule and point each run at the previous
+one: `oneclick -d example.com -diff ./example.com_<previous> -notify <webhook>`. `diff.txt`
+lists what appeared and disappeared per result file, and the notification carries the counts
+and the high-priority findings (never secret values).
+
+#### Results per source (`source_stats.txt`)
+Every passive source and every active method reports:
 
 | column | meaning |
 |---|---|
 | `raw` | everything the source returned |
 | `valid` | usable, in-scope results |
 | `new` | results no earlier source had already found |
-| `status` | `ok`, `partial` (some queries failed), `empty` (ran, returned nothing), `error` (failed), `none` (a check that found nothing -- normal), `skipped` (no API key / technique not enabled) |
+| `status` | `ok`, `partial` (some queries failed), `empty` (ran, returned nothing), `error` (failed), `none` (a check that found nothing -- normal), `skipped` (no API key, or the feature is off) |
 
-The table is printed at the end of the run, saved as `source_stats.txt` and
-`source_stats.json`, and appended to `oneclick.log`; after SubEnum and URLEnum finish, a
-one-line digest (`per source: crtsh=15 rapiddns=20 ...` / `returned nothing / failed (retest):
-...`) is printed right away. Each sub-tool also logs one `[source]` line per source per query
-and a `[stats]` summary into the log. Sources that ran but returned 0 results, or failed, are
-listed under `RETEST` with their last error -- e.g. `HTTP 403 from www.shodan.io`, `HTTP 429`,
-`no such host`, a JSON parse error. A source that ignores HTTP status codes no longer looks like
-"0 subdomains": a 0-result run that hit a 4xx/5xx is reported as that error. Transient
-failures get one automatic retry, and results a source returned before failing (e.g.
-pagination cut off by a rate limit) are kept.
+The table is printed at the end of the run, saved as `source_stats.txt` / `.json`, shown in
+`report.html` and appended to `oneclick.log`; after SubEnum and URLEnum finish a one-line
+digest is printed right away. Sources that returned 0 results or failed are listed under
+`RETEST` with their last error (with any API key removed).
 
-**Install once, run from any folder.** From the repo root:
-```bash
-go install ./oneClick/cmd/oneclick
-```
-This puts an `oneclick` binary in Go's bin directory (`$(go env GOPATH)/bin`, usually
-`~/go/bin` or `%USERPROFILE%\go\bin` -- make sure it's on your `PATH`). From then on, `cd` into
-any folder and run `oneclick -d example.com`: results land in `./example.com_<timestamp>/`
-inside that folder. The binary still runs the sub-tools from this clone (Go must stay
-installed), so keep the clone where it is -- if you move it, re-run the install or set
-`AUTOHUNTING_HOME` to its new path. After `git pull`, re-run the install to pick up changes.
+#### Things to know
+- `-verify-secrets` *uses* the keys it finds (read-only identity calls). Only enable it where
+  the program allows that.
+- `-related` and the names in `tls_related_names.txt` are leads to check against the program's
+  scope; oneClick never tests them.
+- A run directory written by an older oneClick version cannot be resumed by this one (the
+  pipeline changed); start a new run.
+- With `-proxy`, raw port scanning is skipped (it cannot go through an HTTP proxy) and the
+  default web ports are probed instead.
 
-Without installing, the same flags work via `go run .` from `oneClick/cmd/oneclick`:
-```bash
-go run . -d example.com                    # passive-first, fast (default)
-go run . -d example.com -full              # everything on -- the "don't miss anything" run
-go run . -f domains.txt                    # same, for a list of domains
-go run . -d example.com -active            # deeper: zone transfer, crawling, headless browsing
-go run . -d example.com -fuzz-subs         # wordlist-based subdomain DNS brute-force
-go run . -d example.com -fuzz-urls         # wordlist-based URL path/content fuzzing
-go run . -d example.com -mutations         # alterx permutation-based subdomain guessing
-go run . -d example.com -vhost             # Host-header vhost discovery (no DNS record needed)
-go run . -d example.com -port-scan         # TCP port scan every discovered subdomain (top 100 ports)
-go run . -d example.com -port-scan -all-ports        # scan all 65535 ports instead
-go run . -d example.com -port-scan -ports 1-1000,8080,8443  # scan specific ports/ranges instead
-go run . -d example.com -live              # stream each stage's live output to the terminal
-go run . -d example.com -fuzz-subs -vhost -live -quiet-stages  # live, but banners/summaries only
-go run . -d example.com -o results/acme -c 20 -t 120
-go run . -d example.com -active -fuzz-urls -t 30 -ut 600   # short timeout everywhere except URL enumeration
-go run . -resume ./example.com_20260909_030405  # pick up an interrupted run
-go run . -h                                # full option list
-```
-
-**What it is.** oneClick doesn't do any enumeration itself -- every stage's real work happens
-in that stage's own standalone tool (`SubEnum`, `vhosts`, `portScanner`, `URLEnum`,
-`jsAnalyzer`), invoked as a subprocess (`go run .` in that tool's own directory) with flags
-oneClick builds from its own. oneClick's own code is the plumbing: it decides what to run, in
-what order, with which files, and what to do with each stage's result before handing it to
-the next one. That's also why `-live`/`-quiet-stages` and a combined `oneclick.log` exist --
-each subprocess's output has to be explicitly captured and, optionally, mirrored to the
-terminal, rather than just appearing there the way a single in-process tool's would.
-
-**Pipeline steps -- what actually happens, in order:**
-
-1. **Setup.** Parse flags, create the output directory (`./<target>_<timestamp>/` in the folder
-   you ran it from, unless `-o` is given), and write the seed domain(s) from `-d`/`-f` to `input_domains.txt`.
-   A fresh `oneclick.state.json` checkpoint is saved immediately, before any stage has run, so
-   even a run interrupted right here can still be resumed with `-resume`.
-2. **Wordlist prep** -- only when `-fuzz-subs`, `-fuzz-urls`, or `-vhost` is set. Downloads and
-   caches the relevant SecLists wordlist into `oneClick/wordlists/` on first use (or uses
-   `-sw`/`-uw` if given, skipping the download).
-3. **[1/11] Subdomain enumeration.** Runs `SubEnum` against `input_domains.txt`: ~64
-   passive sources always (every keyed source with a key in `config.yaml`, every free one),
-   plus DNS zone transfer with `-active`, DNS brute-force with `-fuzz-subs`, and alterx
-   permutation guessing with `-mutations`, any combination of them. Results are sanitized,
-   deduped, and merged into `subdomains.txt` alongside the original seed domain(s). Per-source
-   counts go to `stats/subenum.json`.
-4. **[2/11] Virtual-host discovery** -- only with `-vhost`/`-full`. Runs `vhosts`' fuzzing mode: every
-   subdomain-wordlist candidate is sent as the `Host` header to each target, keeping the TCP
-   connection fixed, and a candidate is kept only once it's confirmed -- against a live control
-   probe in the same DNS zone, taken at that same moment -- to be genuinely different from what
-   an unrecognized name gets right now. Discovered vhosts go to `vhost_subdomains.txt` and are
-   merged into `subdomains.txt`; hosts that exist but come back with their own, genuinely
-   distinct 403 go to `vhost_403.txt`.
-5. **[3/11] DNS resolution** -- always. Resolves every subdomain (A/AAAA/CNAME): `resolved.txt`
-   (`host  ip,ip  [CNAME target]`), `ips.txt` (unique IPs -- feed them to your own port
-   scanner / Shodan), `cnames.txt`, and `unresolved.txt` (stale names that no longer resolve,
-   with the reason). Also records each root domain's NS / MX / TXT / DMARC records in
-   `dns_records.txt` (SPF includes and verification tokens reveal SaaS vendors in use).
-6. **[4/11] Subdomain takeover check** -- always. Every host with a CNAME is checked against
-   ~45 services from the can-i-take-over-xyz research (S3, GitHub Pages, Heroku, Azure,
-   Shopify, Fastly, Zendesk, Vercel, Netlify...): a CNAME target that is NXDOMAIN on a service
-   where the name can be registered, or the service's "nothing here / unclaimed" page, is
-   written to `takeovers.txt` (`[HIGH]`/`[MEDIUM]`) and shown in the terminal. Every dangling
-   CNAME (target NXDOMAIN), known service or not, goes to `dangling_cnames.txt`. Leads to
-   confirm by hand.
-7. **[5/11] 403 check** -- always runs, regardless of which flags above were used. Every subdomain
-   known so far (from every source above) is probed directly, on its own hostname, for a 403
-   Forbidden response. Only a 403 that's genuinely distinct from whatever the overwhelming
-   majority of other 403s on this run look like is kept -- a WAF/CDN 403-ing every request
-   indiscriminately, or upstream over-collection, would otherwise flood this with noise rather
-   than signal. Combined with vhost's own `vhost_403.txt` findings and deduped, the result
-   becomes `403.txt`, which is merged into `subdomains.txt`.
-8. **[6/11] Port scan** -- only with `-port-scan`, `-all-ports`, `-ports` or `-full`. Runs `portScanner`
-   (TCP-connect) against every subdomain known so far. Only "notable" open ports (not
-   80/443/8080/8443, already covered by every web-facing stage here) are kept: written to
-   `ports.txt`, and merged into `subdomains.txt` as `host:port` so URL enumeration targets that
-   exact port too, not just the default web ports.
-9. **[7/11] HTTP probing** -- always (httpx-style). Requests every host (and `host:port`) over
-   HTTPS and HTTP: `live_hosts.txt` (every base URL that answered), `http_probe.txt`
-   (`url [status] [title] [server:...] [tech:...] [len:...] [-> redirect]`) and
-   `http_probe.json`. Technology hints cover CDNs/WAFs (Cloudflare, Akamai, CloudFront,
-   Imperva...), servers, frameworks (PHP, ASP.NET, Java, Laravel, Django, Next.js...), CMSs
-   and high-value apps (Jenkins, GitLab, Grafana, Kibana, Jira, Swagger UI, GraphiQL,
-   phpMyAdmin, Spring Boot error pages, directory listings...). Every in-scope `<script src>`
-   on the probed pages (after up to 3 redirects) is saved to `probe_scripts.txt` and fed to JS
-   analysis -- so JS files get analyzed even without `-active` crawling.
-10. **[8/11] URL enumeration.** Runs `URLEnum` against the final `subdomains.txt`: passive
-   sources always -- Wayback Machine, Common Crawl, urlscan.io (no key needed), AlienVault OTX
-   and VirusTotal (with keys) -- plus `robots.txt` (every Allow/Disallow path) and
-   `sitemap.xml` (including nested sitemap indexes and `Sitemap:` lines from robots.txt) on
-   every live host, crawling and headless-browser rendering with `-active`, and path/content
-   wordlist fuzzing with `-fuzz-urls`. Every URL found is deduped and written to `urls.txt`.
-   Per-source counts go to `stats/urlenum.json`.
-11. **[9/11] JS analysis.** Filters `urls.txt` down to `.js` files (`js_urls.txt`) and runs
-   `jsAnalyzer` once over all of them (`js_analysis.json`, per file). From that:
-   `secrets.json` (grouped by secret, not by URL, as before), `js_endpoints.txt`,
-   `js_params.txt`, `cloud_buckets.txt` (S3/GCS/Azure), `npm_packages.txt` (dependency-confusion
-   candidates) and `js_subdomains.txt` -- in-scope subdomains referenced only from JS, which
-   no earlier stage saw (also added to `subdomains.txt`; re-run or check them manually).
-12. **[10/11] URL intelligence** -- offline analysis of `urls.txt`: `params.txt` (every
-   parameter name), `urls_with_params.txt`, `gf/{xss,ssrf,sqli,lfi,redirect,rce,idor,ssti,debug}.txt`
-   (URLs whose parameter names suggest that vulnerability class, after the gf patterns),
-   `sensitive_files.txt` (backups, dumps, archives, configs, keys, `.git`/`.env`, actuator,
-   swagger, phpinfo...) and `documents.txt` (pdf/doc/xls/csv...).
-13. **[11/11] Categorize.** Scans the final `subdomains.txt` and `urls.txt` for names that point at
-   high-value targets and writes two quick-triage lists (hosts first, then URLs):
-   - `admin.txt` -- admin interfaces: `admin`/`administrator` anywhere in a word (also
-     catching `wp-admin`, `phpmyadmin`, `sysadmin`, `adminer`...), plus `cpanel`, `whm`,
-     `plesk`, `webmin`, `panel`, `dashboard`, `console`, `manage`/`manager`, `backoffice`,
-     `backend`, `staff`...
-   - `dev.txt` -- non-production environments: `dev`, `test`, `qa`, `uat`, `stage`/`staging`,
-     `stg`, `preprod`, `sandbox`, `demo`, `beta`, `alpha`, `debug`, `preview`, `canary`,
-     `int`, `lab`... including variants like `dev2`, `api-dev`, `apidev`, `devapi`, `testapp`.
-   - `api.txt` -- APIs: `api`/`apis` (also `api2`, `apidocs`, `devapi`, `restapi`), `graphql`,
-     `swagger`, `openapi`, `rest`, `rpc`/`grpc`, `soap`/`wsdl`, `gateway`, and version path
-     segments like `/v1/` or `/v2/`.
-
-   Matching is per word (split on `.`, `-`, `_`, `/`...), not a raw substring, so `latest`,
-   `contest`, `device` or `testimonials` don't match. Hostnames are matched on their subdomain
-   part only (a target named `devcorp.com` doesn't flag every host), and URLs on their host,
-   path and query-parameter *names*. A target can appear in more than one file (`dev-api.example.com`
-   is in both `dev.txt` and `api.txt`). All three files are always regenerated, including on resume.
-14. **Results per source.** Merges `stats/*.json` into `source_stats.txt`/`.json` (see
-   above) and prints the table.
-15. **Summary.** Writes `SUMMARY.txt` -- counts and file paths for everything above, plus how
-   many sources returned results / came back empty / failed / were skipped -- and prints it
-   to the terminal.
-
-Every host merged into `subdomains.txt` -- from SubEnum, vhost discovery, the 403 probe or the
-port scan -- must be one of the input targets or a subdomain of one; anything else a passive
-source returns is dropped, so the active stages never touch out-of-scope hosts.
-
-Every stage marks itself done in `oneclick.state.json` the moment it finishes, which is what
-makes `-resume <output-dir>` work after an interruption (Ctrl+C, a crash, a closed terminal):
-it restores the original target and every flag automatically, skips whatever the checkpoint
-says already completed, and picks up with whatever's left. See the resume/state paragraph
-further below for details.
-
-Results (subdomains, vhost-discovered subdomains on their own when `-vhost` is used
-(`vhost_subdomains.txt`), every subdomain that returns 403 Forbidden from any source --
-passive, brute-force, or vhost discovery (`403.txt`, always checked, also merged back into
-`subdomains.txt`) -- URLs, the filtered list of JS files, `secrets.json`, every notable open
-port (`ports.txt`, also merged back into `subdomains.txt`) when `-port-scan` is used,
-`admin.txt`, `dev.txt` and `api.txt`, a `SUMMARY.txt`, and a combined log) are written to
-`./<target>_<timestamp>/` inside the folder you ran oneclick from, unless `-o` is given. Active mode is off by default
-since it can take from several minutes up to an hour (see the URLEnum notes above); pass
-`-active` when you want deeper coverage.
-
-`-fuzz-subs` and `-fuzz-urls` each enable wordlist-based fuzzing independently — DNS
-brute-force for subdomain enumeration, and path/content discovery (baseline-diffing) for URL
-enumeration — and independently of `-active`/`-mutations`, so any combination works. On first
-use each downloads and caches its own SecLists wordlist (`subdomains-top1million-5000.txt`,
-`common.txt`) into `oneClick/wordlists/`; pass `-sw <path>`/`-uw <path>` to use your own
-instead (which also implies the matching `-fuzz-subs`/`-fuzz-urls`, so you don't need both).
-Like `-active`, they're thorough but slow (thousands of candidates per target). `-fuzz-subs`
-bumps the default normal-request timeout (`-t`) to 300s unless set explicitly; `-fuzz-urls`
-bumps both `-t` and URL enumeration's own timeout (`-ut`/`-url-timeout`, see below) to 300s,
-since it directly affects URL enumeration's own workload.
-
-oneClick tracks two separate per-request timeouts: `-t`/`-timeout` for every "normal" stage
-(subdomain enumeration, vhost discovery, the 403 check, port scanning, JS secret scanning),
-and `-ut`/`-url-timeout` for URL enumeration alone (its passive and active phases alike).
-They're kept apart because URL enumeration's own requests -- a full page crawl/headless load
-per seed with `-active`, or a wordlist fuzz of thousands of paths per seed with `-fuzz-urls`
--- can legitimately need much more time per request than a plain subdomain/vhost/port probe
-does; sharing one timeout used to mean bumping it for URL enumeration's sake made every other
-stage wait just as long on a single slow request too. Both default to 60s, and each is bumped
-to 300s independently by the flags that actually slow down what it covers (`-active` bumps
-both; `-fuzz-subs` and `-vhost` bump only `-t`; `-fuzz-urls` bumps both) unless set explicitly.
-
-`-mutations` enables alterx permutation-based subdomain guessing (e.g. trying `dev-api` and
-`api-dev` once `api` is known). It's off by default and independent of `-active`, `-fuzz-subs`,
-and `-fuzz-urls` — combine it with any of them.
-
-`-vhost` finds virtual hosts that don't exist in DNS at all — only in the target server's own
-routing config — which every DNS-based technique above (passive sources, `-fuzz-subs`,
-`-mutations`) is blind to by nature. It probes each target directly over HTTP(S) with the
-`Host` header swapped to `word.domain` for every entry in the subdomain wordlist (the same one
-`-fuzz-subs` downloads/uses, or `-sw`), keeping the connection target fixed, and reports a
-candidate only once it's confirmed, against a *live* control probe taken at that same moment
-(not just a baseline captured once at the start), to be genuinely different from what an
-unrecognized host gets right now. The control probe itself is also built as `random.domain` --
-a subdomain of the same target zone, not an unrelated/foreign host -- since a CDN or WAF
-commonly treats an unrecognized name that's still inside its own zone (falling through to the
-origin's generic catch-all vhost) differently from a Host header for a totally unrelated
-domain (often blocked at the edge before ever reaching the origin); comparing against the
-latter would never match the former, making every real candidate look "distinct" regardless of
-whether it's an actual hit. That live-recheck is what keeps a WAF or rate limit triggered
-mid-scan (or a target that simply 403s every unconfigured name in its zone) from turning the
-entire wordlist into "hits" -- once that happens every remaining response starts looking
-different from the stale starting baseline, which a one-time baseline comparison alone can't
-tell apart from a real discovery. This is the
-`vhosts` tool's fuzzing mode (see above) wired in automatically; discovered vhosts are merged
-into the subdomain list before URL enumeration runs, so they get the same downstream
-treatment as anything DNS found -- and are also written on their own to
-`vhost_subdomains.txt`, so you can tell which entries in `subdomains.txt` came from DNS versus
-from vhost fuzzing alone. A candidate whose 403 Forbidden is, by that same live-control check,
-genuinely distinct from what an unrecognized host gets right now is written to
-`vhost_403.txt`. Off by default, independent of
-`-active`/`-mutations`/`-fuzz-subs`/`-fuzz-urls`, and combinable with any of them; also bumps
-the default normal-request timeout (`-t`) to 300s unless set explicitly -- it doesn't touch
-`-url-timeout`, since vhost discovery doesn't run URL enumeration.
-
-Once every subdomain is known -- from passive sources, `-fuzz-subs`, and `-vhost` alike --
-every one of them is probed directly, on its own hostname, for a 403 Forbidden response.
-Unlike `-vhost`'s own check (which tests wordlist *guesses* against an unknown routing
-target), every host here is already a confirmed, real subdomain -- but that alone doesn't
-guarantee its 403 is host-specific signal: a WAF/CDN can 403 every request indiscriminately
-regardless of hostname, and upstream over-collection (e.g. a DNS brute-force run into a
-wildcarded zone, which used to hand this stage thousands of hosts that were never really
-distinct) can flood it the same way an unconfirmed vhost guess would. So only a 403 that's
-genuinely distinct from whatever the overwhelming majority of other 403s on this run look
-like is kept; a shared response shape across most of the confirmed hosts is treated as a
-generic block rather than real signal. This step always runs, regardless of which flags
-above were used (even a bare `go run . -d example.com` with no flags at all). Combined with
-`-vhost`'s own `vhost_403.txt` findings and deduped, the result becomes `403.txt`, which is
-then merged into `subdomains.txt`: a 403 usually means the host exists and is worth a closer
-look, not that it doesn't exist, so it gets the same downstream treatment (URL enumeration,
-port scanning) as anything else discovered. One caveat: a `-vhost`-only host has no DNS record of its own (that
-was the whole point of finding it that way), so once merged into `subdomains.txt` it can still
-only actually be reached the same way `-vhost` reached it -- later stages that resolve DNS
-directly (URL enumeration, `-port-scan`) won't be able to connect to it under its bare name.
-
-`-port-scan` TCP-connect scans every discovered subdomain (including any found via `-vhost`)
-with `portScanner`, the top 100 most commonly open ports by default. Pass `-all-ports` to scan
-all 65535 instead, or `-ports <spec>` (e.g. `80,443,8000-8100`, same comma/range syntax as
-`portScanner`'s own `-ports`) for a specific list -- either flag implies `-port-scan`, and
-`-ports` wins if both are given. Only "notable" open ports -- not 80, 443, 8080, or 8443, the
-common web ports already covered by every other web-facing stage here -- are kept: written to
-`ports.txt`, and merged into `subdomains.txt` as `host:port` (URLEnum's seed-building
-understands a port in its input, so this makes URL enumeration target that exact port
-directly, not just the default web ones). Off by default, independent of every other stage,
-and combinable with any of
-them.
-
-By default, each stage's own output only goes into `oneclick.log`, keeping the terminal to
-oneClick's own progress lines. Pass `-live` to also stream it to the terminal as it happens --
-each stage (subdomain/URL/vhost fuzzing especially) logs a line for every discovery and every
-network error as it runs, which is a lot of output on a large wordlist. Add `-quiet-stages`
-alongside `-live` to suppress that raw per-item stream from the terminal while still printing
-oneClick's own stage banners and the summary line after each stage finishes; the full raw
-output is unaffected in `oneclick.log` either way. `-quiet-stages` has no effect without
-`-live`, since nothing streams to the terminal in the first place.
-
-Every run checkpoints its progress to `oneclick.state.json` in the output directory,
-updated as soon as each phase (subdomain enumeration, vhost discovery, port scanning, URL
-enumeration, secret scanning) finishes -- so if the run is interrupted (Ctrl+C, a crash, a
-closed terminal), nothing already completed is lost. Resume it with
-`-resume <output-dir>` (the directory printed as `output:` at the start of the run, and
-again in the message a Ctrl+C prints): it restores the original target and every flag
-automatically -- don't pass anything else alongside `-resume` -- skips whatever phases the
-state file marks done, and picks up with whatever's left. Resuming an already-fully-completed
-run is a harmless no-op that just regenerates `SUMMARY.txt`. `oneclick.log` is appended to
-across resumes rather than overwritten, so the full history of a multi-attempt run stays in
-one file.
+---
 
 ## 🤝 Contributing
 

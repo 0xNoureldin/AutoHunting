@@ -2,314 +2,434 @@ package runner
 
 import (
 	"bufio"
-	"crypto/tls"
-	"encoding/json"
+	"context"
+	"errors"
 	"fmt"
-	"github.com/corpix/uarand"
-	"github.com/cyinnove/logify"
-	"github.com/ditashi/jsbeautifier-go/jsbeautifier"
-	"io"
 	"net/http"
 	"os"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/cyinnove/logify"
+	"github.com/noureldinSAF/AutoHunting/netx"
 )
 
-// maxJSBytes caps how much of a single response is read. Real bundles are
-// well under this; anything larger is almost certainly not a script worth
-// regex-scanning (and reading it unbounded risks exhausting memory).
-const maxJSBytes = 20 << 20
-
-var (
-	clientOnce   sync.Once
-	sharedClient *http.Client
+const (
+	defaultFlushEvery    = 100
+	defaultFlushInterval = 60 * time.Second
+	// sourceMapConcurrency bounds how many source maps are held in memory.
+	sourceMapConcurrency = 2
 )
 
-// getClient returns one client shared by every request, so connections to
-// the same host are reused instead of a fresh TCP+TLS handshake (and a
-// leaked idle transport) per file. The timeout covers the whole exchange,
-// body read included.
-func getClient(opts AnalyzeOptions) *http.Client {
-	clientOnce.Do(func() {
-		sharedClient = &http.Client{
-			Timeout: opts.Timeout,
-			Transport: &http.Transport{
-				TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
-				MaxIdleConnsPerHost: 4,
-			},
-		}
-	})
-	return sharedClient
+// Scanner fetches and analyses JS files. One Scanner serves a whole run:
+// it owns the HTTP clients, the archive fallback state, the verification
+// cache and the secret patterns.
+type Scanner struct {
+	opts     AnalyzeOptions
+	patterns *PatternSet
+	target   *http.Client    // target traffic, through netx
+	archive  *archiveFetcher // nil without -archive
+	verifier *verifier       // nil without -verify
+	beauty   *beautifier
+	mapSlots chan struct{}
 }
 
-// GetContent fetches url and returns its body, refusing responses that
-// can't be the JavaScript file asked for: non-2xx statuses, and HTML pages.
-// Archive-sourced JS URLs are frequently dead, and single-page apps answer
-// any unknown path with 200 + index.html; scanning those error/HTML pages
-// produced "secrets" that came from a generic page, not from the script.
-func GetContent(url string, opts AnalyzeOptions) (string, error) {
-	client := getClient(opts)
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return "", err
+// NewScanner prepares a run. It fails when the extra patterns file cannot
+// be loaded.
+func NewScanner(opts AnalyzeOptions, concurrency int) (*Scanner, error) {
+	if concurrency <= 0 {
+		concurrency = 1
 	}
-	req.Header.Set("User-Agent", uarand.GetRandom())
-
-	resp, err := client.Do(req)
-	if err != nil {
-		logify.Errorf("HTTP request failed for %s: %v", url, err)
-		return "", err
+	s := &Scanner{
+		opts:   opts,
+		target: newTargetClient(opts.Timeout),
+		// Twice the workers: every worker can beautify while as many runs
+		// that timed out are still finishing. Beyond that, files are
+		// analysed unbeautified instead of adding goroutines.
+		beauty:   newBeautifier(2 * concurrency),
+		mapSlots: make(chan struct{}, sourceMapConcurrency),
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		return "", fmt.Errorf("unexpected status %d for %s", resp.StatusCode, url)
-	}
-	if isHTMLContentType(resp.Header.Get("Content-Type")) {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		return "", fmt.Errorf("got an HTML page instead of JavaScript for %s (soft 404?)", url)
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxJSBytes))
-	if err != nil {
-		logify.Errorf("Error reading response body from %s: %v", url, err)
-		return "", err
-	}
-	if looksLikeHTML(body) {
-		return "", fmt.Errorf("got an HTML page instead of JavaScript for %s (soft 404?)", url)
-	}
-	return string(body), nil
-}
-
-func isHTMLContentType(ct string) bool {
-	ct = strings.ToLower(ct)
-	return strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml")
-}
-
-// looksLikeHTML catches HTML served with a missing or wrong Content-Type.
-func looksLikeHTML(body []byte) bool {
-	head := body
-	if len(head) > 512 {
-		head = head[:512]
-	}
-	t := strings.ToLower(strings.TrimSpace(string(head)))
-	return strings.HasPrefix(t, "<!doctype html") || strings.HasPrefix(t, "<html")
-}
-
-func BeatifyJS(source string, opts AnalyzeOptions) string {
-	const MaxBeautifySize = 5 * 1024 * 1024 // 5 MB
-	if len(source) > MaxBeautifySize {
-		return source
-	}
-
-	prettryChan := make(chan string, 1)
-	errChan := make(chan string, 1)
-	go func() {
-		opts := jsbeautifier.DefaultOptions()
-		pretty, err := jsbeautifier.Beautify(&source, opts)
+	if opts.PatternsFile == "" {
+		s.patterns = defaultPatternSet()
+	} else {
+		ps, err := NewPatternSet(opts.PatternsFile)
 		if err != nil {
-			errChan <- source
-			return
+			return nil, err
 		}
-		prettryChan <- pretty
-	}()
+		s.patterns = ps
+	}
+	if opts.Archive {
+		s.archive = newArchiveFetcher(opts)
+	}
+	if opts.Verify {
+		s.verifier = newVerifier(opts)
+	}
+	return s, nil
+}
 
-	timeout := time.NewTimer(opts.Timeout)
+// Patterns returns the secret patterns of this run.
+func (s *Scanner) Patterns() *PatternSet { return s.patterns }
 
-	defer timeout.Stop()
+// fetch reads rawURL from the target and, when that fails and -archive is
+// on, from the archive. It returns where the content came from.
+func (s *Scanner) fetch(ctx context.Context, rawURL string, limit int64) (*fetched, string, error) {
+	f, err := fetchFile(ctx, s.target, rawURL, limit, "")
+	if err == nil {
+		return f, SourceLive, nil
+	}
+	// No archive for a host that is out of scope, nor once interrupted.
+	if s.archive == nil || ctx.Err() != nil || errors.Is(err, netx.ErrExcluded) {
+		return nil, "", err
+	}
+	af, aerr := s.archive.fetch(ctx, rawURL, limit)
+	if aerr != nil {
+		if errors.Is(aerr, errArchiveDisabled) {
+			return nil, "", err
+		}
+		return nil, "", fmt.Errorf("%v; %v", err, aerr)
+	}
+	af.URL = rawURL // relative references resolve against the original URL
+	return af, SourceArchive, nil
+}
+
+// ScanURL fetches and analyses one URL: a JS file (any extension -- .js,
+// .mjs, none) or, when the path ends in ".map", a source map.
+func (s *Scanner) ScanURL(ctx context.Context, rawURL string) (ScanResult, error) {
+	isMap := isSourceMapURL(rawURL)
+	limit := int64(maxJSBytes)
+	if isMap {
+		limit = maxMapBytes
+	}
+	f, source, err := s.fetch(ctx, rawURL, limit)
+	if err != nil {
+		return ScanResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return ScanResult{}, err
+	}
+
+	acc := newAccumulator()
+	if isMap {
+		sm, err := parseSourceMap(f.Body)
+		if err != nil {
+			return ScanResult{}, err
+		}
+		select {
+		case s.mapSlots <- struct{}{}:
+		case <-ctx.Done():
+			return ScanResult{}, ctx.Err()
+		}
+		acc.addSourceMap(sm, s.opts, s.patterns)
+		<-s.mapSlots
+	} else {
+		body := string(f.Body)
+		pretty := s.beauty.beautify(ctx, body, beautifyWait(s.opts.Timeout))
+		acc.addText(pretty, s.opts, s.patterns, source, "")
+		if s.opts.SourceMaps {
+			s.addSourceMapOf(ctx, acc, rawURL, body, f, source)
+		}
+	}
+
+	res := acc.result()
+	res.URL = rawURL
+	res.Source = source
+	if s.verifier != nil {
+		for _, m := range res.SecretMatches {
+			m.Verified = s.verifier.verify(ctx, m.Value)
+		}
+	}
+	return res, nil
+}
+
+// addSourceMapOf finds, fetches and analyses the source map of a JS file.
+//
+// The map is the one named by the file's sourceMappingURL comment (or
+// SourceMap header); without one, "<url>.map" is tried on the target. The
+// archive is asked for a map only when the file names it -- guessing there
+// would double the archive requests for nothing.
+func (s *Scanner) addSourceMapOf(ctx context.Context, acc *accumulator, jsURL, body string, f *fetched, source string) {
+	ref := sourceMapReference(body, f)
 
 	select {
-	case pretty := <-prettryChan:
-		return pretty
-	case <-timeout.C:
-		return source
-	case err := <-errChan:
-		logify.Errorf("Error beautifying JS content: %v", err)
-		return source
+	case s.mapSlots <- struct{}{}:
+	case <-ctx.Done():
+		return
 	}
+	defer func() { <-s.mapSlots }()
 
-}
-
-func setToSlice(set map[string]struct{}) []string {
-	slice := make([]string, 0, len(set))
-	for key := range set {
-		slice = append(slice, key)
+	var data []byte
+	if strings.HasPrefix(ref, "data:") {
+		d, ok := inlineSourceMap(ref)
+		if !ok {
+			return
+		}
+		data = d
+	} else {
+		explicit := ref != ""
+		var mapURL string
+		var ok bool
+		switch {
+		case explicit:
+			mapURL, ok = resolveSourceMapURL(jsURL, ref)
+		case source == SourceLive:
+			mapURL, ok = guessSourceMapURL(jsURL)
+		}
+		if !ok {
+			return
+		}
+		if source == SourceLive {
+			mf, err := fetchFile(ctx, s.target, mapURL, maxMapBytes, "")
+			if err == nil {
+				data = mf.Body
+			} else if errors.Is(err, netx.ErrExcluded) {
+				return
+			}
+		}
+		if data == nil && explicit && s.archive != nil && ctx.Err() == nil {
+			if mf, err := s.archive.fetch(ctx, mapURL, maxMapBytes); err == nil {
+				data = mf.Body
+			}
+		}
+		if data == nil {
+			return
+		}
 	}
-	return slice
+	sm, err := parseSourceMap(data)
+	if err != nil {
+		return
+	}
+	acc.addSourceMap(sm, s.opts, s.patterns)
 }
 
-// secretPatterns is compiled exactly once at package init, mirroring the other
-// regexes in vars.go. LoadSecretPatterns used to call regexp.MustCompile for
-// every pattern on every single JS file scan (ScanJSURL -> AnalyzeJSContent ->
-// FindSecrets -> LoadSecretPatterns), which is wasted CPU work repeated once
-// per file for the lifetime of a scan instead of once for the whole process.
-var secretPatterns = []SecretPattern{
-	// --- Cloud providers ---
-	{Name: "AWS Access Key ID", Re: regexp.MustCompile(`AKIA[0-9A-Z]{16}`)},
-	{Name: "AWS Temporary Access Key ID", Re: regexp.MustCompile(`ASIA[0-9A-Z]{16}`)},
-	{Name: "AWS Secret Key", Re: regexp.MustCompile(`(?i)aws(?:.{0,20})?(?:secret)?(?:.{0,20})?['"]([0-9a-zA-Z/+]{40})['"]`)},
-	{Name: "Google API Key", Re: regexp.MustCompile(`AIza[0-9A-Za-z-_]{35}`)},
-	{Name: "Google OAuth Access Token", Re: regexp.MustCompile(`ya29\.[0-9A-Za-z\-_]+`)},
-	{Name: "Azure Storage Account Key", Re: regexp.MustCompile(`AccountKey=[A-Za-z0-9+/]{86}==`)},
-	{Name: "DigitalOcean Personal Access Token", Re: regexp.MustCompile(`dop_v1_[a-f0-9]{64}`)},
-
-	// --- Source control / package registries ---
-	{Name: "GitHub Personal Access Token", Re: regexp.MustCompile(`ghp_[0-9A-Za-z]{36}`)},
-	{Name: "GitHub Fine-Grained PAT", Re: regexp.MustCompile(`github_pat_[0-9A-Za-z_]{20,}`)},
-	{Name: "GitHub OAuth/App Token", Re: regexp.MustCompile(`gh[ours]_[0-9A-Za-z]{36}`)},
-	{Name: "GitLab Personal Access Token", Re: regexp.MustCompile(`glpat-[0-9A-Za-z\-_]{20}`)},
-	{Name: "npm Access Token", Re: regexp.MustCompile(`npm_[0-9A-Za-z]{36}`)},
-
-	// --- Payments ---
-	{Name: "Stripe Secret Key", Re: regexp.MustCompile(`sk_(?:live|test)_[0-9A-Za-z]{16,64}`)},
-	{Name: "Stripe Restricted Key", Re: regexp.MustCompile(`rk_(?:live|test)_[0-9A-Za-z]{16,64}`)},
-	{Name: "Square Access Token", Re: regexp.MustCompile(`sq0atp-[0-9A-Za-z\-_]{22}`)},
-	{Name: "Square OAuth Secret", Re: regexp.MustCompile(`sq0csp-[0-9A-Za-z\-_]{43}`)},
-	{Name: "PayPal Braintree Access Token", Re: regexp.MustCompile(`access_token\$production\$[0-9a-z]{16}\$[0-9a-f]{32}`)},
-
-	// --- Messaging / comms ---
-	{Name: "Slack Token", Re: regexp.MustCompile(`xox[baprs]-[0-9]{10,}-[0-9]{10,}-[a-zA-Z0-9]{24,}`)},
-	{Name: "Slack Webhook URL", Re: regexp.MustCompile(`https://hooks\.slack\.com/services/T[0-9A-Za-z]{6,12}/B[0-9A-Za-z]{6,12}/[0-9A-Za-z]{16,32}`)},
-	{Name: "SendGrid API Key", Re: regexp.MustCompile(`SG\.[0-9A-Za-z\-_]{20,24}\.[0-9A-Za-z\-_]{38,45}`)},
-	{Name: "Mailgun API Key", Re: regexp.MustCompile(`key-[0-9a-f]{32}`)},
-	{Name: "Facebook Access Token", Re: regexp.MustCompile(`EAACEdEose0cBA[0-9A-Za-z]+`)},
-	{Name: "Discord Bot Token", Re: regexp.MustCompile(`[MN][a-zA-Z0-9_-]{23,25}\.[a-zA-Z0-9_-]{6}\.[a-zA-Z0-9_-]{27,40}`)},
-
-	// --- Generic / structural ---
-	{Name: "JWT", Re: regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`)},
-	{Name: "Private Key Block", Re: regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----`)},
-	{Name: "Credentials in URL", Re: regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]{1,15}://[A-Za-z0-9._%+-]{1,64}:[^\s"'@/]{3,64}@[A-Za-z0-9.-]+`)},
-	{Name: "Generic API Key/Secret", Re: regexp.MustCompile(`(?i)(api[_-]?key|apikey|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|password|passwd)\s*[:=]\s*['"]([A-Za-z0-9_\-.+/=]{12,100})['"]`)},
-}
-
-func LoadSecretPatterns() ([]SecretPattern, error) {
-	return secretPatterns, nil
-}
-
+// MultiError carries the per-URL failures of a run.
 type MultiError struct{ Errs []error }
 
-func (m MultiError) Error() string { return m.Errs[0].Error() } // simple
+func (m MultiError) Error() string {
+	if len(m.Errs) == 1 {
+		return m.Errs[0].Error()
+	}
+	return fmt.Sprintf("%d URLs failed; first: %v", len(m.Errs), m.Errs[0])
+}
 
-func ScanJSURLs(urls []string, concurrency int, opts AnalyzeOptions) ([]ScanResult, error) {
+// progress holds the results of a run while it is in flight and writes
+// them to the output file as it goes.
+type progress struct {
+	opts  AnalyzeOptions
+	every int
+	total int
+
+	mu        sync.Mutex
+	results   []ScanResult
+	ok        []bool
+	errs      []error
+	completed int
+	dirty     bool // results not yet written
+
+	writeMu  sync.Mutex
+	writeErr error
+}
+
+func newProgress(total int, opts AnalyzeOptions) *progress {
+	every := opts.FlushEvery
+	if every <= 0 {
+		every = defaultFlushEvery
+	}
+	return &progress{opts: opts, every: every, total: total, results: make([]ScanResult, total), ok: make([]bool, total)}
+}
+
+// snapshot returns the successful results so far, in input order.
+func (p *progress) snapshot() ([]ScanResult, int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]ScanResult, 0, len(p.results))
+	for i := range p.results {
+		if p.ok[i] {
+			out = append(out, p.results[i])
+		}
+	}
+	p.dirty = false
+	return out, p.completed
+}
+
+// flush writes what is done so far (atomically: temp file + rename).
+func (p *progress) flush(final bool) error {
+	if p.opts.Output == "" {
+		return nil
+	}
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	results, completed := p.snapshot()
+	data, err := EncodeOutput(results, p.opts)
+	if err == nil {
+		err = WriteFileAtomic(p.opts.Output, data)
+	}
+	if err != nil {
+		if p.writeErr == nil {
+			logify.Errorf("Error writing %s: %v", p.opts.Output, err)
+		}
+		p.writeErr = err
+		return err
+	}
+	p.writeErr = nil
+	if !final {
+		logify.Infof("Progress: %d/%d URL(s) done, partial results written to %s", completed, p.total, p.opts.Output)
+	}
+	return nil
+}
+
+// done records the outcome of URL i and writes partial results every
+// p.every completed URLs.
+func (p *progress) done(i int, res ScanResult, err error) {
+	p.mu.Lock()
+	if err != nil {
+		p.errs = append(p.errs, err)
+	} else {
+		p.results[i] = res
+		p.ok[i] = true
+		p.dirty = true
+	}
+	p.completed++
+	flush := p.dirty && p.completed%p.every == 0
+	p.mu.Unlock()
+	if flush {
+		_ = p.flush(false)
+	}
+}
+
+func (p *progress) isDirty() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.dirty
+}
+
+// startTicker writes partial results every interval while there is
+// something new; the returned function stops it.
+func (p *progress) startTicker() (stop func()) {
+	if p.opts.Output == "" {
+		return func() {}
+	}
+	interval := p.opts.FlushInterval
+	if interval <= 0 {
+		interval = defaultFlushInterval
+	}
+	quit := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-quit:
+				return
+			case <-t.C:
+				if p.isDirty() {
+					_ = p.flush(false)
+				}
+			}
+		}
+	}()
+	return func() { close(quit); <-finished }
+}
+
+// Scan analyses urls with at most concurrency in flight and returns the
+// successful results in input order. With opts.Output set it writes
+// partial results while running and the final results at the end, so an
+// interrupt (cancel ctx) does not lose the work done. The error is a
+// *WriteError when the output could not be written, else a MultiError
+// when some URLs failed.
+func (s *Scanner) Scan(ctx context.Context, urls []string, concurrency int) ([]ScanResult, error) {
 	urls = sanitizeURLs(urls)
 	if len(urls) == 0 {
+		// Still leave a valid (empty) output file for whoever reads it.
+		if s.opts.Output != "" {
+			if data, err := EncodeOutput(nil, s.opts); err != nil {
+				return []ScanResult{}, &WriteError{Path: s.opts.Output, Err: err}
+			} else if err := WriteFileAtomic(s.opts.Output, data); err != nil {
+				return []ScanResult{}, &WriteError{Path: s.opts.Output, Err: err}
+			}
+		}
 		return []ScanResult{}, fmt.Errorf("no URLs provided")
 	}
 	if concurrency <= 0 {
 		concurrency = 1
 	}
 
-	results := make([]ScanResult, len(urls))
-	ok := make([]bool, len(urls))
-	errs := make(chan error, len(urls))
+	p := newProgress(len(urls), s.opts)
+	stopTicker := p.startTicker()
 
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, concurrency)
-	var mu sync.Mutex
-
+dispatch:
 	for i, u := range urls {
-		i, u := i, strings.TrimSpace(u)
+		// Take the slot BEFORE starting the goroutine: at most concurrency
+		// goroutines exist, instead of one parked goroutine per URL.
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break dispatch
+		}
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
 		wg.Add(1)
-		go func() {
+		go func(i int, u string) {
 			defer wg.Done()
-			sem <- struct{}{}
 			defer func() { <-sem }()
-
-			if u == "" {
-				errs <- fmt.Errorf("empty url at index %d", i)
-				return
+			res, err := s.ScanURL(ctx, u)
+			switch {
+			case err == nil:
+				logify.Infof("%s [%s]: subdomains=%d cloud=%d endpoints=%d params=%d npm=%d secrets=%d source_files=%d",
+					u, res.Source, len(res.Subdomains), len(res.CloudBuckets), len(res.Endpoints),
+					len(res.Parameters), len(res.NpmPackages), len(res.SecretMatches), len(res.SourceFiles))
+			case ctx.Err() != nil:
+				err = fmt.Errorf("interrupted while scanning %s: %w", u, ctx.Err())
+			default:
+				logify.Errorf("Failed to scan %s: %v", u, err)
+				err = fmt.Errorf("error scanning %s: %w", u, err)
 			}
-
-			res, err := ScanJSURL(u, opts)
-			if err != nil {
-				errs <- fmt.Errorf("error scanning %s: %w", u, err)
-				return
-			}
-
-			mu.Lock()
-			results[i] = res
-			ok[i] = true
-			mu.Unlock()
-		}()
+			p.done(i, res, err)
+		}(i, u)
 	}
-
 	wg.Wait()
-	close(errs)
+	stopTicker()
 
-	var allErrs []error
-	for e := range errs {
-		allErrs = append(allErrs, e)
-	}
-
-	// Keep only successful results (so you don’t get zero-value entries).
-	final := make([]ScanResult, 0, len(urls))
-	for i := range results {
-		if ok[i] {
-			final = append(final, results[i])
+	final, _ := p.snapshot()
+	if s.opts.Output != "" {
+		if err := p.flush(true); err != nil {
+			return final, &WriteError{Path: s.opts.Output, Err: err}
 		}
 	}
-
-	if len(allErrs) > 0 {
-		return final, MultiError{Errs: allErrs} // partial results + error
+	if len(p.errs) > 0 {
+		return final, MultiError{Errs: p.errs} // partial results + error
 	}
 	return final, nil
 }
 
+// ScanJSURLs analyses urls (see Scanner.Scan).
+func ScanJSURLs(urls []string, concurrency int, opts AnalyzeOptions) ([]ScanResult, error) {
+	return ScanJSURLsContext(context.Background(), urls, concurrency, opts)
+}
+
+// ScanJSURLsContext is ScanJSURLs with a context: cancelling it stops the
+// run; the results completed so far are written and returned.
+func ScanJSURLsContext(ctx context.Context, urls []string, concurrency int, opts AnalyzeOptions) ([]ScanResult, error) {
+	s, err := NewScanner(opts, concurrency)
+	if err != nil {
+		return []ScanResult{}, err
+	}
+	return s.Scan(ctx, urls, concurrency)
+}
+
+// ScanJSURL fetches and analyses one URL.
 func ScanJSURL(url string, opts AnalyzeOptions) (ScanResult, error) {
-	// Placeholder for actual scanning logic
-	body, err := GetContent(url, opts)
+	s, err := NewScanner(opts, 1)
 	if err != nil {
-		logify.Errorf("Failed to scan JS file at %s: %v", url, err)
 		return ScanResult{}, err
 	}
-
-	res, err := AnalyzeJSContent(body, opts)
-	if err != nil {
-		logify.Errorf("Failed to analyze JS content from %s: %v", url, err)
-		return ScanResult{}, err
-	}
-
-	res.URL = url
-	return res, nil
-}
-
-func EncodeResults(results []ScanResult) ([]byte, error) {
-	// Placeholder for actual encoding logic
-	return json.MarshalIndent(results, "", "  ")
-}
-
-// GroupSecretsByValue collapses per-URL secret matches into one entry per
-// distinct (pattern, value) pair, listing every URL it was found in. URLs
-// with no secret matches contribute nothing and are dropped entirely,
-// rather than appearing as an empty/URL-only entry.
-func GroupSecretsByValue(results []ScanResult) []SecretGroup {
-	type key struct{ pattern, value string }
-	index := make(map[key]int)
-	groups := []SecretGroup{}
-
-	for _, r := range results {
-		for _, m := range r.SecretMatches {
-			k := key{m.PatternName, m.Value}
-			if i, ok := index[k]; ok {
-				groups[i].URLs = append(groups[i].URLs, r.URL)
-				continue
-			}
-			index[k] = len(groups)
-			groups = append(groups, SecretGroup{
-				Pattern: m.PatternName,
-				Value:   m.Value,
-				URLs:    []string{r.URL},
-			})
-		}
-	}
-	return groups
-}
-
-func EncodeSecretGroups(groups []SecretGroup) ([]byte, error) {
-	return json.MarshalIndent(groups, "", "  ")
+	return s.ScanURL(context.Background(), url)
 }
 
 // ReadInputFromFile reads one entry per line, trimming whitespace and
@@ -379,6 +499,7 @@ func sanitizeURLs(in []string) []string {
 	return out
 }
 
+// Only returns options with just the listed extractions enabled.
 func Only(list string) AnalyzeOptions {
 	// all false by default
 	var o AnalyzeOptions
@@ -398,5 +519,14 @@ func Only(list string) AnalyzeOptions {
 			o.Secrets = true
 		}
 	}
+	return o
+}
+
+// WithOnly returns o with the extractions replaced by those in list (see
+// Only); every other option is kept.
+func (o AnalyzeOptions) WithOnly(list string) AnalyzeOptions {
+	sel := Only(list)
+	o.Subdomains, o.Cloud, o.Endpoints = sel.Subdomains, sel.Cloud, sel.Endpoints
+	o.Params, o.Npm, o.Secrets = sel.Params, sel.Npm, sel.Secrets
 	return o
 }
