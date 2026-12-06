@@ -4,9 +4,13 @@ import (
 	"context"
 	"crypto/tls"
 	"net/http"
+	"os"
+	"strings"
 	"time"
+
 	"github.com/noureldinSAF/AutoHunting/URLEnum/internal/config"
-    //"net"
+	"gopkg.in/yaml.v3"
+	//"net"
 )
 
 type Source interface {
@@ -23,17 +27,37 @@ func NewSession(timeout int) *http.Client {
 				InsecureSkipVerify: true,
 			},
 		},
-	
 	}
 
 }
 
-
+// ExtractALLAPIKeys returns URLEnum's own config.yaml keys, merged with
+// the keys of the shared config named by $AUTOHUNTING_SHARED_CONFIG (oneClick
+// points it at SubEnum's config.yaml, so a virustotal/alienvault/urlscan key
+// configured once there is used by both tools). URLEnum's own keys win for
+// any source configured in both.
 func ExtractALLAPIKeys() (map[string][]string, error) {
 	cfg, err := config.ReadConfig()
 	if err != nil {
 		return nil, err
 	}
-
-	return cfg.Config, nil
+	keys := map[string][]string{}
+	if shared := strings.TrimSpace(os.Getenv("AUTOHUNTING_SHARED_CONFIG")); shared != "" {
+		if data, err := os.ReadFile(shared); err == nil {
+			var sc struct {
+				Config map[string][]string `yaml:"config"`
+			}
+			if yaml.Unmarshal(data, &sc) == nil {
+				for k, v := range sc.Config {
+					keys[k] = v
+				}
+			}
+		}
+	}
+	for k, v := range cfg.Config {
+		if len(v) > 0 {
+			keys[k] = v
+		}
+	}
+	return keys, nil
 }

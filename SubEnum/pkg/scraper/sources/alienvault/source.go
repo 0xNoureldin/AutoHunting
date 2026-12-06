@@ -58,7 +58,7 @@ func (s *Source) Search(query string, client *http.Client) ([]string, error) {
 		return nil, err
 	}
 
-	req.Header.Set("Authorization", "Bearer "+randomApiKey)
+	req.Header.Set("X-OTX-API-KEY", randomApiKey)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -86,4 +86,3 @@ func (s *Source) Search(query string, client *http.Client) ([]string, error) {
 func init() {
 	rand.Seed(time.Now().UnixNano())
 }
-

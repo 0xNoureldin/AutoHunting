@@ -1,0 +1,112 @@
+# API keys for SubEnum's passive sources -- and, through oneClick, for URLEnum
+# too (oneClick points URLEnum at this same file, so a key added here is used
+# by both). Copy the entries you have keys for into config.yaml next to this
+# file. Several keys per source are fine: one is picked at random per request.
+#
+# Every source NOT listed here is free and always runs. A keyed source with no
+# key is skipped -- every run logs which ones, and oneClick's source_stats.txt
+# lists them as "skipped (no API key in config.yaml)", so you can see what
+# coverage you're missing.
+#
+# The ones that matter most (most unique results for free/cheap tiers) are
+# marked [*].
+config:
+  # --- Passive DNS / subdomain datasets ---
+  securitytrails:   # [*] https://securitytrails.com/app/account/credentials
+    - YOUR_KEY
+  virustotal:       # [*] https://www.virustotal.com/gui/my-apikey (also used for URLs)
+    - YOUR_KEY
+  chaos:            # [*] https://cloud.projectdiscovery.io/ (free)
+    - YOUR_KEY
+  alienvault:       # [*] https://otx.alienvault.com/ -> settings (free; also used for URLs)
+    - YOUR_KEY
+  shodan:           # [*] https://account.shodan.io/
+    - YOUR_KEY
+  github:           # [*] GitHub personal access token (no scopes needed)
+    - ghp_YOUR_TOKEN
+  censys:           # [*] format  API_ID:API_SECRET   https://search.censys.io/account/api
+    - API_ID:API_SECRET
+  fullhunt:         # https://fullhunt.io/user/settings/
+    - YOUR_KEY
+  bevigil:          # https://bevigil.com/osint-api
+    - YOUR_KEY
+  binaryedge:       # https://app.binaryedge.io/account/api
+    - YOUR_KEY
+  leakix:           # https://leakix.net/settings/api
+    - YOUR_KEY
+  netlas:           # https://app.netlas.io/profile/
+    - YOUR_KEY
+  dnsdumpster:      # https://dnsdumpster.com/ (API key)
+    - YOUR_KEY
+  certspotter:      # optional -- runs without a key at a low hourly quota
+    - YOUR_KEY
+  c99:              # https://api.c99.nl/
+    - YOUR_KEY
+  whoisxmlapi:      # https://user.whoisxmlapi.com/products
+    - YOUR_KEY
+  dnsdb:            # https://www.domaintools.com/products/farsight-dnsdb/
+    - YOUR_KEY
+  dnsrepo:          # format  TOKEN:APIKEY
+    - TOKEN:APIKEY
+  driftnet:         # https://driftnet.io/
+    - YOUR_KEY
+  merklemap:        # https://www.merklemap.com/
+    - YOUR_KEY
+  rsecloud:         # https://rsecloud.com/
+    - YOUR_KEY
+  robtex:           # https://www.robtex.com/api/
+    - YOUR_KEY
+  arpsyndicate:     # https://www.subdomain.center/
+    - YOUR_KEY
+  bufferover:       # https://tls.bufferover.run/
+    - YOUR_KEY
+  builtwith:        # https://api.builtwith.com/
+    - YOUR_KEY
+  digitalyama:      # https://digitalyama.com/
+    - YOUR_KEY
+  odin:             # https://odin.io/
+    - YOUR_KEY
+  pugrecon:         # https://pugrecon.com/
+    - YOUR_KEY
+  redhuntlabs:      # format  PROTOCOL:HOST:KEY  e.g. https://reconapi.redhuntlabs.com:YOUR_KEY
+    - https://reconapi.redhuntlabs.com:YOUR_KEY
+  intelx:           # format  HOST:KEY  e.g. 2.intelx.io:YOUR_KEY
+    - 2.intelx.io:YOUR_KEY
+
+  # --- Search engines / internet scanners ---
+  fofa:             # format  EMAIL:KEY
+    - EMAIL:KEY
+  zoomeyeapi:       # format  HOST:KEY  e.g. api.zoomeye.ai:YOUR_KEY
+    - api.zoomeye.ai:YOUR_KEY
+  quake:            # https://quake.360.net/
+    - YOUR_KEY
+  huntermap:        # https://hunter.how/
+    - YOUR_KEY
+  onyphe:           # https://www.onyphe.io/
+    - YOUR_KEY
+  google:           # format  API_KEY:CX (Programmable Search Engine)
+    - API_KEY:CX
+  gitlab:           # GitLab personal access token (read_api)
+    - glpat-YOUR_TOKEN
+  facebook:         # format  APP_ID:APP_SECRET (Certificate Transparency API)
+    - APP_ID:APP_SECRET
+  threatbook:       # https://x.threatbook.com/
+    - YOUR_KEY
+  chinaz:           # https://api.chinaz.com/
+    - YOUR_KEY
+  windvane:         # https://windvane.lichoin.com/
+    - YOUR_KEY
+
+  # --- RapidAPI-hosted finders ---
+  rapidapi:         # format  RAPIDAPI_KEY:WHOISXML_KEY
+    - RAPIDAPI_KEY:WHOISXML_KEY
+  rapidfinder:      # RapidAPI key
+    - YOUR_KEY
+  rapidscan:        # RapidAPI key
+    - YOUR_KEY
+  coderog:          # RapidAPI key
+    - YOUR_KEY
+
+  # --- URLEnum-only sources (oneClick shares this file with URLEnum) ---
+  urlscan:          # optional -- runs without a key at a lower quota  https://urlscan.io/user/profile/
+    - YOUR_KEY

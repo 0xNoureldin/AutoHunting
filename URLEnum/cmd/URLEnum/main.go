@@ -1,9 +1,10 @@
 // this is the script of url enumeration tool
 package main
+
 import (
 	"flag"
-	"time"
 	"github.com/cyinnove/logify"
+	"time"
 	//"github.com/noureldinSAF/AutoHunting/URLEnum/internal/runner"
 	"github.com/noureldinSAF/AutoHunting/URLEnum/test"
 )
@@ -21,6 +22,8 @@ func main() {
 	flag.BoolVar(&options.ActiveEnabled, "active", false, "Enable active scanning mode (crawl + headless)")
 	flag.BoolVar(&options.IncludeSubdomains, "subs", false, "Include subdomains in active scanning")
 	flag.StringVar(&options.Wordlist, "w", "", "Wordlist file for path/content fuzzing (one path per line, enabled independently of -active)")
+	flag.BoolVar(&options.NoWellKnown, "no-wellknown", false, "Don't collect robots.txt/sitemap.xml URLs from live hosts")
+	flag.StringVar(&options.StatsFile, "stats", "", "Write a JSON report of results per source/method to this file")
 	flag.Parse()
 
 	if err := test.Run(options); err != nil {
@@ -30,4 +33,3 @@ func main() {
 	elapsed := time.Since(startTime)
 	logify.Infof("URL enumeration completed in %s", elapsed)
 }
-	

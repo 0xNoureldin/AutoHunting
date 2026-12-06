@@ -1,10 +1,12 @@
 package runner
 
 import (
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"subenum/pkg/active/alterx"
 	dnsprobe "subenum/pkg/active/dnsbrobe"
@@ -22,7 +24,9 @@ func Run(opts *Options) error {
 		return err
 	}
 
-	srcs, client, err := loadSources(opts)
+	stats := newStatsCollector()
+
+	srcs, client, err := loadSources(opts, stats)
 	if err != nil {
 		return err
 	}
@@ -37,14 +41,14 @@ func Run(opts *Options) error {
 	for _, q := range queries {
 		logify.Infof("Starting passive enumeration for: %s", q)
 
-		queryCount := runPassive(q, srcs, client, opts, set)
+		queryCount := runPassive(q, srcs, client, opts, set, stats)
 
 		if opts.ActiveEnabled {
-			queryCount += runZoneTransfer(q, opts, set)
+			queryCount += runZoneTransfer(q, opts, set, stats)
 		}
 
 		if len(wordlist) > 0 {
-			queryCount += runWordlistBruteForce(q, wordlist, opts, set)
+			queryCount += runWordlistBruteForce(q, wordlist, opts, set, stats)
 		}
 
 		logify.Infof("Query %s: Found %d unique subdomain(s) (Total: %d)", q, queryCount, set.Len())
@@ -54,7 +58,7 @@ func Run(opts *Options) error {
 	logify.Infof("Passive enumeration completed: Found %d unique subdomain(s)", len(uniqueSubdomains))
 
 	if opts.Mutations {
-		newActiveCount, err := runActive(uniqueSubdomains, opts, set)
+		newActiveCount, err := runActive(uniqueSubdomains, opts, set, stats)
 		if err != nil {
 			return err
 		}
@@ -62,9 +66,27 @@ func Run(opts *Options) error {
 		logify.Infof("Mutation-based enumeration completed: Found %d new subdomain(s) (Total: %d)", newActiveCount, set.Len())
 	}
 
+	if !opts.ActiveEnabled {
+		stats.skip("zonetransfer", "active", "disabled (needs -active)")
+	}
+	if len(wordlist) == 0 {
+		stats.skip("bruteforce", "active", "disabled (needs -w wordlist)")
+	}
+	if !opts.Mutations {
+		stats.skip("mutations", "active", "disabled (needs -mutations)")
+	}
+
 	if opts.OutputFile != "" {
 		if err := utils.WriteOutputToFile(opts.OutputFile, uniqueSubdomains); err != nil {
 			logify.Fatalf("Error writing output file: %s", err)
+		}
+	}
+
+	entries := stats.finalize()
+	logSummary(entries)
+	if opts.StatsFile != "" {
+		if err := writeStatsFile(opts.StatsFile, entries); err != nil {
+			logify.Errorf("Could not write stats file %s: %s", opts.StatsFile, err)
 		}
 	}
 
@@ -141,17 +163,98 @@ func loadWordlist(opts *Options) ([]string, error) {
 	return cleaned, nil
 }
 
-func loadSources(opts *Options) ([]scraper.Source, *http.Client, error) {
+func loadSources(opts *Options, stats *statsCollector) ([]scraper.Source, *http.Client, error) {
 	apiKeys, err := scraper.ExtractALLAPIKeys()
 	if err != nil {
 		logify.Fatalf("Error extracting API keys: %s", err)
 	}
 
 	client := scraper.NewSession(opts.Timeout)
-	srcs := sources.GetAllSources(apiKeys)
+	srcs, skipped := sources.ResolveSources(apiKeys)
 
-	logify.Infof("Loaded %d source(s) for enumeration", len(srcs))
+	names := make([]string, 0, len(skipped))
+	for _, sk := range skipped {
+		stats.skip(sk.Name, "passive", sk.Reason)
+		names = append(names, sk.Name)
+	}
+	logify.Infof("Loaded %d source(s) for enumeration (%d skipped, no API key)", len(srcs), len(skipped))
+	if len(skipped) > 0 {
+		logify.Errorf("Sources skipped for lack of an API key (add keys to config.yaml to enable): %s", strings.Join(names, ", "))
+	}
 	return srcs, client, nil
+}
+
+// sourceRetryDelay is how long to wait before the single retry a source
+// gets after a transient failure (5xx, timeout, connection reset...).
+const sourceRetryDelay = 5 * time.Second
+
+// statusRecorder wraps a source's HTTP transport and remembers every
+// 4xx/5xx response it saw. Many sources never look at the status code, so
+// a blocked, rate-limited or broken API used to look exactly like "this
+// domain has no subdomains"; with this, a 0-result run that hit an HTTP
+// error is reported as the error it is.
+type statusRecorder struct {
+	base http.RoundTripper
+	mu   sync.Mutex
+	bad  []string
+}
+
+func (t *statusRecorder) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(r)
+	if err == nil && resp.StatusCode >= 400 {
+		t.mu.Lock()
+		t.bad = append(t.bad, fmt.Sprintf("HTTP %d from %s", resp.StatusCode, r.URL.Host))
+		t.mu.Unlock()
+	}
+	return resp, err
+}
+
+// searchWithDiagnostics runs src with its own status-recording client (see
+// statusRecorder) and turns "no results, but the API answered with an HTTP
+// error" into an error.
+func searchWithDiagnostics(src scraper.Source, root string, client *http.Client) ([]string, error) {
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	rec := &statusRecorder{base: base}
+	c := *client
+	c.Transport = rec
+
+	domains, err := searchSource(src, root, &c)
+	if err == nil && len(domains) == 0 {
+		rec.mu.Lock()
+		if n := len(rec.bad); n > 0 {
+			err = fmt.Errorf("no results; %s", rec.bad[n-1])
+		}
+		rec.mu.Unlock()
+	}
+	return domains, err
+}
+
+// isTransient reports whether err looks worth a retry: not a permanent
+// condition such as a hostname that doesn't resolve, a missing key or an
+// auth failure.
+func isTransient(err error) bool {
+	msg := strings.ToLower(err.Error())
+	for _, permanent := range []string{"no such host", "api key", "http 401", "http 403", "http 404", "unauthorized", "forbidden"} {
+		if strings.Contains(msg, permanent) {
+			return false
+		}
+	}
+	return true
+}
+
+// searchSource runs one source, turning a panic inside it (a malformed API
+// response hitting an unchecked index, say) into an error instead of
+// taking down the whole enumeration with it.
+func searchSource(src scraper.Source, root string, client *http.Client) (domains []string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return src.Search(root, client)
 }
 
 // maxPassiveSourceWorkers bounds how many passive sources are queried at
@@ -162,7 +265,7 @@ func loadSources(opts *Options) ([]scraper.Source, *http.Client, error) {
 // old one-source-at-a-time loop did across ~60 sources.
 const maxPassiveSourceWorkers = 20
 
-func runPassive(q string, srcs []scraper.Source, client *http.Client, opts *Options, set *domainSet) int {
+func runPassive(q string, srcs []scraper.Source, client *http.Client, opts *Options, set *domainSet, stats *statsCollector) int {
 	root := utils.NormalizeHost(q)
 	if root == "" {
 		logify.Errorf("Skipping invalid query %q", q)
@@ -184,27 +287,36 @@ func runPassive(q string, srcs []scraper.Source, client *http.Client, opts *Opti
 		go func() {
 			defer wg.Done()
 			for src := range jobs {
-				domains, err := src.Search(root, client)
-				if err != nil {
-					if opts.Verbose {
-						logify.Errorf("Source %s failed: %s", src.Name(), err)
-					}
-					continue
+				start := time.Now()
+				// Partial results returned alongside an error (a source that
+				// paginates and gets rate-limited halfway, say) are still real
+				// subdomains -- keep them instead of discarding the lot.
+				domains, err := searchWithDiagnostics(src, root, client)
+				if err != nil && len(domains) == 0 && isTransient(err) {
+					logify.Infof("[source] %s failed for %s (%s), retrying once", src.Name(), root, truncate(oneLine(err.Error()), 120))
+					time.Sleep(sourceRetryDelay)
+					domains, err = searchWithDiagnostics(src, root, client)
 				}
 
 				added, dropped := 0, 0
+				valid := map[string]struct{}{}
 				for _, d := range domains {
 					h := utils.NormalizeHost(d)
 					if h == "" || shouldSkip(h) || !utils.InScope(h, root) {
 						dropped++
 						continue
 					}
+					valid[h] = struct{}{}
 					if set.Add(h) {
 						added++
 					}
 				}
-				if opts.Verbose {
-					logify.Infof("Source %s: %d result(s), %d new, %d dropped (invalid/out of scope)", src.Name(), len(domains), added, dropped)
+				dur := time.Since(start)
+				stats.record(src.Name(), "passive", len(domains), len(valid), added, dur, err)
+				if err != nil {
+					logify.Errorf("[source] %s failed for %s after %s (%d partial result(s) kept): %s", src.Name(), root, dur.Round(time.Millisecond), len(valid), oneLine(err.Error()))
+				} else {
+					logify.Infof("[source] %s: %d result(s), %d valid in-scope, %d new, %d dropped for %s (%s)", src.Name(), len(domains), len(valid), added, dropped, root, dur.Round(time.Millisecond))
 				}
 				countMu.Lock()
 				count += added
@@ -222,8 +334,11 @@ func runPassive(q string, srcs []scraper.Source, client *http.Client, opts *Opti
 	return count
 }
 
-func runZoneTransfer(q string, opts *Options, set *domainSet) int {
+func runZoneTransfer(q string, opts *Options, set *domainSet, stats *statsCollector) int {
+	start := time.Now()
 	if !zonetransfer.IsVulnerable(q, opts.Timeout) {
+		stats.record("zonetransfer", "active", 0, 0, 0, time.Since(start), nil)
+		logify.Infof("[method] zonetransfer: %s does not allow AXFR (0 results)", q)
 		return 0
 	}
 
@@ -231,22 +346,25 @@ func runZoneTransfer(q string, opts *Options, set *domainSet) int {
 
 	zoneSubs, err := zonetransfer.GetSubdomains(q, opts.Timeout)
 	if err != nil {
+		stats.record("zonetransfer", "active", 0, 0, 0, time.Since(start), err)
 		logify.Errorf("Zone transfer failed for %s: %s", q, err)
 		return 0
 	}
 
-	added := 0
+	added, valid := 0, 0
 	for _, s := range zoneSubs {
 		h := utils.NormalizeHost(s)
 		if h == "" || !utils.InScope(h, q) {
 			continue
 		}
+		valid++
 		if set.Add(h) {
 			added++
 		}
 	}
+	stats.record("zonetransfer", "active", len(zoneSubs), valid, added, time.Since(start), nil)
 
-	logify.Infof("Zone transfer discovered %d subdomain(s) for %s", len(zoneSubs), q)
+	logify.Infof("[method] zonetransfer: %d record(s), %d valid, %d new for %s", len(zoneSubs), valid, added, q)
 	return added
 }
 
@@ -265,7 +383,8 @@ const dnsProbeTimeoutSeconds = 5
 // runWordlistBruteForce builds a candidate subdomain for every wordlist
 // entry ("word" + "." + q), concurrently DNS-probes them, and adds the
 // ones with a live record to set.
-func runWordlistBruteForce(q string, wordlist []string, opts *Options, set *domainSet) int {
+func runWordlistBruteForce(q string, wordlist []string, opts *Options, set *domainSet, stats *statsCollector) int {
+	start := time.Now()
 	candidates := make([]string, 0, len(wordlist))
 	for _, w := range wordlist {
 		candidates = append(candidates, w+"."+q)
@@ -285,16 +404,19 @@ func runWordlistBruteForce(q string, wordlist []string, opts *Options, set *doma
 			added++
 		}
 	}
+	stats.record("bruteforce", "active", len(candidates), len(alive), added, time.Since(start), nil)
 
-	logify.Infof("DNS brute-force discovered %d subdomain(s) for %s", added, q)
+	logify.Infof("[method] bruteforce: %d candidate(s), %d resolved, %d new for %s", len(candidates), len(alive), added, q)
 	return added
 }
 
-func runActive(uniqueSubdomains []string, opts *Options, set *domainSet) (int, error) {
+func runActive(uniqueSubdomains []string, opts *Options, set *domainSet, stats *statsCollector) (int, error) {
+	start := time.Now()
 	logify.Infof("Starting active enumeration for %d subdomain(s)", len(uniqueSubdomains))
 
 	mutationSubs, err := alterx.RunMutator(uniqueSubdomains, opts.MaxMutationsSize, opts.Enrich)
 	if err != nil {
+		stats.record("mutations", "active", 0, 0, 0, time.Since(start), err)
 		logify.Errorf("Mutation generation failed: %s", err)
 		return 0, err
 	}
@@ -316,6 +438,8 @@ func runActive(uniqueSubdomains []string, opts *Options, set *domainSet) (int, e
 			newCount++
 		}
 	}
+	stats.record("mutations", "active", len(mutationSubs), len(alive), newCount, time.Since(start), nil)
+	logify.Infof("[method] mutations: %d candidate(s), %d resolved, %d new", len(mutationSubs), len(alive), newCount)
 	return newCount, nil
 }
 

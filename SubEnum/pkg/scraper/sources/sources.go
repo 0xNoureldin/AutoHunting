@@ -1,6 +1,9 @@
 package sources
 
 import (
+	"regexp"
+	"strings"
+
 	"subenum/pkg/scraper"
 	"subenum/pkg/scraper/sources/abuseipdb"
 	"subenum/pkg/scraper/sources/alienvault"
@@ -24,6 +27,7 @@ import (
 	"subenum/pkg/scraper/sources/dnsdumpster"
 	"subenum/pkg/scraper/sources/dnsrepo"
 	"subenum/pkg/scraper/sources/driftnet"
+	"subenum/pkg/scraper/sources/facebook"
 	"subenum/pkg/scraper/sources/fofa"
 	"subenum/pkg/scraper/sources/fullhunt"
 	"subenum/pkg/scraper/sources/github"
@@ -90,6 +94,7 @@ var AllSources = [...]scraper.Source{
 	&dnsdumpster.Source{},
 	&dnsrepo.Source{},
 	&driftnet.Source{},
+	&facebook.Source{},
 	&fofa.Source{},
 	&fullhunt.Source{},
 	&github.Source{},
@@ -133,107 +138,112 @@ var AllSources = [...]scraper.Source{
 	&zoomeyeapi.Source{},
 }
 
-// GetAllSources returns all available sources based on provided API keys
+// constructors builds a keyed instance of every source that accepts API
+// keys. Every package with a New(keys) constructor must be listed here:
+// a source missing from this map can never receive its keys (it used to be
+// a hand-written switch, which silently left alienvault, certspotter,
+// dnsdumpster and facebook out -- configured keys for them were ignored).
+var constructors = map[string]func([]string) scraper.Source{
+	"alienvault":     func(k []string) scraper.Source { return alienvault.New(k) },
+	"arpsyndicate":   func(k []string) scraper.Source { return arpsyndicate.New(k) },
+	"bevigil":        func(k []string) scraper.Source { return bevigil.New(k) },
+	"binaryedge":     func(k []string) scraper.Source { return binaryedge.New(k) },
+	"bufferover":     func(k []string) scraper.Source { return bufferover.New(k) },
+	"builtwith":      func(k []string) scraper.Source { return builtwith.New(k) },
+	"c99":            func(k []string) scraper.Source { return c99.New(k) },
+	"censys":         func(k []string) scraper.Source { return censys.New(k) },
+	"certspotter":    func(k []string) scraper.Source { return certspotter.New(k) },
+	"chaos":          func(k []string) scraper.Source { return chaos.New(k) },
+	"chinaz":         func(k []string) scraper.Source { return chinaz.New(k) },
+	"coderog":        func(k []string) scraper.Source { return coderog.New(k) },
+	"digitalyama":    func(k []string) scraper.Source { return digitalyama.New(k) },
+	"dnsdb":          func(k []string) scraper.Source { return dnsdb.New(k) },
+	"dnsdumpster":    func(k []string) scraper.Source { return dnsdumpster.New(k) },
+	"dnsrepo":        func(k []string) scraper.Source { return dnsrepo.New(k) },
+	"driftnet":       func(k []string) scraper.Source { return driftnet.New(k) },
+	"facebook":       func(k []string) scraper.Source { return facebook.New(k) },
+	"fofa":           func(k []string) scraper.Source { return fofa.New(k) },
+	"fullhunt":       func(k []string) scraper.Source { return fullhunt.New(k) },
+	"github":         func(k []string) scraper.Source { return github.New(k) },
+	"gitlab":         func(k []string) scraper.Source { return gitlab.New(k) },
+	"google":         func(k []string) scraper.Source { return google.New(k) },
+	"huntermap":      func(k []string) scraper.Source { return huntermap.New(k) },
+	"intelx":         func(k []string) scraper.Source { return intelx.New(k) },
+	"leakix":         func(k []string) scraper.Source { return leakix.New(k) },
+	"merklemap":      func(k []string) scraper.Source { return merklemap.New(k) },
+	"netlas":         func(k []string) scraper.Source { return netlas.New(k) },
+	"odin":           func(k []string) scraper.Source { return odin.New(k) },
+	"onyphe":         func(k []string) scraper.Source { return onyphe.New(k) },
+	"pugrecon":       func(k []string) scraper.Source { return pugrecon.New(k) },
+	"quake":          func(k []string) scraper.Source { return quake.New(k) },
+	"rapidapi":       func(k []string) scraper.Source { return rapidapi.New(k) },
+	"rapidfinder":    func(k []string) scraper.Source { return rapidfinder.New(k) },
+	"rapidscan":      func(k []string) scraper.Source { return rapidscan.New(k) },
+	"redhuntlabs":    func(k []string) scraper.Source { return redhuntlabs.New(k) },
+	"robtex":         func(k []string) scraper.Source { return robtex.New(k) },
+	"rsecloud":       func(k []string) scraper.Source { return rsecloud.New(k) },
+	"securitytrails": func(k []string) scraper.Source { return securitytrails.New(k) },
+	"shodan":         func(k []string) scraper.Source { return shodan.New(k) },
+	"threatbook":     func(k []string) scraper.Source { return threatbook.New(k) },
+	"virustotal":     func(k []string) scraper.Source { return virustotal.New(k) },
+	"whoisxmlapi":    func(k []string) scraper.Source { return whoisxmlapi.New(k) },
+	"windvane":       func(k []string) scraper.Source { return windvane.New(k) },
+	"zoomeyeapi":     func(k []string) scraper.Source { return zoomeyeapi.New(k) },
+}
+
+// SkippedSource is a source that was not run, and why.
+type SkippedSource struct {
+	Name   string
+	Reason string
+}
+
+// GetAllSources returns all available sources based on provided API keys.
 func GetAllSources(apiKeys map[string][]string) []scraper.Source {
-	var sources []scraper.Source
+	active, _ := ResolveSources(apiKeys)
+	return active
+}
 
-	// Loop through all registered sources
+// ResolveSources returns the sources that will run (keyed instances for
+// every source with keys in config.yaml, keyless ones as-is) and the ones
+// that can't run because they need a key that isn't configured -- reported
+// rather than silently dropped, so a run's logs say exactly which sources
+// were never tried.
+func ResolveSources(apiKeys map[string][]string) (active []scraper.Source, skipped []SkippedSource) {
 	for _, source := range AllSources {
-		sourceName := source.Name()
-
-		// If source requires API key, check if we have keys for it
-		if source.RequiresAPIKey() {
-			if keys, ok := apiKeys[sourceName]; ok && len(keys) > 0 {
-				switch sourceName {
-				case "arpsyndicate":
-					sources = append(sources, arpsyndicate.New(keys))
-				case "bevigil":
-					sources = append(sources, bevigil.New(keys))
-				case "binaryedge":
-					sources = append(sources, binaryedge.New(keys))
-				case "bufferover":
-					sources = append(sources, bufferover.New(keys))
-				case "builtwith":
-					sources = append(sources, builtwith.New(keys))
-				case "c99":
-					sources = append(sources, c99.New(keys))
-				case "censys":
-					sources = append(sources, censys.New(keys))
-				case "chaos":
-					sources = append(sources, chaos.New(keys))
-				case "chinaz":
-					sources = append(sources, chinaz.New(keys))
-				case "coderog":
-					sources = append(sources, coderog.New(keys))
-				case "digitalyama":
-					sources = append(sources, digitalyama.New(keys))
-				case "dnsdb":
-					sources = append(sources, dnsdb.New(keys))
-				case "dnsrepo":
-					sources = append(sources, dnsrepo.New(keys))
-				case "driftnet":
-					sources = append(sources, driftnet.New(keys))
-				case "fofa":
-					sources = append(sources, fofa.New(keys))
-				case "fullhunt":
-					sources = append(sources, fullhunt.New(keys))
-				case "github":
-					sources = append(sources, github.New(keys))
-				case "gitlab":
-					sources = append(sources, gitlab.New(keys))
-				case "google":
-					sources = append(sources, google.New(keys))
-				case "huntermap":
-					sources = append(sources, huntermap.New(keys))
-				case "intelx":
-					sources = append(sources, intelx.New(keys))
-				case "leakix":
-					sources = append(sources, leakix.New(keys))
-				case "merklemap":
-					sources = append(sources, merklemap.New(keys))
-				case "netlas":
-					sources = append(sources, netlas.New(keys))
-				case "odin":
-					sources = append(sources, odin.New(keys))
-				case "onyphe":
-					sources = append(sources, onyphe.New(keys))
-				case "pugrecon":
-					sources = append(sources, pugrecon.New(keys))
-				case "quake":
-					sources = append(sources, quake.New(keys))
-				case "rapidapi":
-					sources = append(sources, rapidapi.New(keys))
-				case "rapidfinder":
-					sources = append(sources, rapidfinder.New(keys))
-				case "rapidscan":
-					sources = append(sources, rapidscan.New(keys))
-				case "redhuntlabs":
-					sources = append(sources, redhuntlabs.New(keys))
-				case "robtex":
-					sources = append(sources, robtex.New(keys))
-				case "rsecloud":
-					sources = append(sources, rsecloud.New(keys))
-				case "securitytrails":
-					sources = append(sources, securitytrails.New(keys))
-				case "shodan":
-					sources = append(sources, shodan.New(keys))
-				case "threatbook":
-					sources = append(sources, threatbook.New(keys))
-				case "virustotal":
-					sources = append(sources, virustotal.New(keys))
-				case "whoisxmlapi":
-					sources = append(sources, whoisxmlapi.New(keys))
-				case "windvane":
-					sources = append(sources, windvane.New(keys))
-				case "zoomeyeapi":
-					sources = append(sources, zoomeyeapi.New(keys))
-				}
+		name := source.Name()
+		keys := nonEmpty(apiKeys[name])
+		if len(keys) > 0 {
+			if ctor, ok := constructors[name]; ok {
+				active = append(active, ctor(keys))
+				continue
 			}
-		} else {
-			// Source doesn't require API key, add it directly
-			sources = append(sources, source)
+		}
+		if source.RequiresAPIKey() {
+			reason := "no API key in config.yaml"
+			if len(keys) > 0 {
+				reason = "keys configured but source has no constructor (bug)"
+			}
+			skipped = append(skipped, SkippedSource{Name: name, Reason: reason})
+			continue
+		}
+		active = append(active, source)
+	}
+	return active, skipped
+}
+
+// placeholderKey matches the placeholder values used in
+// config.example.yaml (YOUR_KEY, API_ID:API_SECRET, EMAIL:KEY...), so
+// copying the template as-is doesn't turn every keyed source into a
+// guaranteed authentication failure.
+var placeholderKey = regexp.MustCompile(`YOUR_|^[A-Z_:]+$`)
+
+func nonEmpty(keys []string) []string {
+	out := keys[:0:0]
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k != "" && !placeholderKey.MatchString(k) {
+			out = append(out, k)
 		}
 	}
-
-	return sources
+	return out
 }

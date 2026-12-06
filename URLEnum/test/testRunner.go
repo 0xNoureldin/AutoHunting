@@ -15,6 +15,7 @@ import (
 	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/active/crawl"
 	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/active/fuzz"
 	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/active/headless"
+	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/active/wellknown"
 	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/scraper"
 	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/scraper/sources"
 	"github.com/noureldinSAF/AutoHunting/URLEnum/pkg/utils"
@@ -25,6 +26,11 @@ import (
 // aggressive clients). It's skipped before a worker's first query, so a run
 // with a single query no longer ends on a pointless 10s sleep.
 const passiveQueryPause = 10 * time.Second
+
+// apiQueryPause is the (shorter) spacing used for the API-backed passive
+// sources (urlscan, OTX, VirusTotal), whose free tiers allow a few requests
+// a minute.
+const apiQueryPause = 3 * time.Second
 
 // liveProbeTimeoutCap bounds the per-request timeout used to decide which
 // scheme (if any) a seed host answers on before crawling/fuzzing it.
@@ -68,14 +74,16 @@ func Run(opts *Options) error {
 	allResults := make(map[string]string)
 	var resultsMu sync.Mutex
 
-	addResult := func(u string) {
+	// addResult reports whether u was a new unique URL, so every source and
+	// method can be credited with how many URLs only it contributed.
+	addResult := func(u string) bool {
 		u = strings.TrimSpace(u)
 		if u == "" || !utils.IsInformationalURL(u) {
-			return
+			return false
 		}
 		key := utils.DedupKey(u)
 		if key == "" {
-			return
+			return false
 		}
 		rep := utils.CanonicalURL(u)
 		if rep == "" {
@@ -83,11 +91,14 @@ func Run(opts *Options) error {
 		}
 
 		resultsMu.Lock()
+		defer resultsMu.Unlock()
 		if _, exists := allResults[key]; !exists {
 			allResults[key] = rep
+			return true
 		}
-		resultsMu.Unlock()
+		return false
 	}
+	stats := newStatsCollector()
 	resultCount := func() int {
 		resultsMu.Lock()
 		defer resultsMu.Unlock()
@@ -112,37 +123,38 @@ func Run(opts *Options) error {
 	// =========================
 	// Passive enumeration
 	// =========================
-	srcs := sources.GetAllSources(apiKeys)
-
-	var webSrc, ccSrc scraper.Source
-	for _, s := range srcs {
-		switch strings.ToLower(strings.TrimSpace(s.Name())) {
-		case "webarchive":
-			webSrc = s
-		case "commoncrawl":
-			ccSrc = s
+	srcs, skipped := sources.ResolveSources(apiKeys)
+	for _, sk := range skipped {
+		stats.skip(sk.Name, "passive", sk.Reason)
+	}
+	if len(skipped) > 0 {
+		names := make([]string, 0, len(skipped))
+		for _, sk := range skipped {
+			names = append(names, sk.Name)
 		}
+		logify.Errorf("URL sources skipped for lack of an API key (add keys to config.yaml to enable): %s", strings.Join(names, ", "))
 	}
 
 	timeout := time.Duration(opts.Timeout) * time.Second
 	var wg sync.WaitGroup
-	if webSrc != nil {
+	for _, src := range srcs {
+		name := strings.ToLower(strings.TrimSpace(src.Name()))
+		workers, pause, label := 1, apiQueryPause, strings.ToUpper(name)
+		switch name {
+		case "webarchive":
+			workers, pause, label = webWorkers, passiveQueryPause, "WEB"
+		case "commoncrawl":
+			workers, pause, label = ccWorkers, passiveQueryPause, "CC"
+		}
 		wg.Add(1)
-		go func() {
+		go func(src scraper.Source, workers int, pause time.Duration, label string) {
 			defer wg.Done()
-			runPassiveSource(webSrc, "WEB", webWorkers, opts.queries, timeout, addResult, resultCount)
-		}()
-	} else {
-		logify.Errorf("webarchive source not found; skipping webarchive workers")
-	}
-	if ccSrc != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			runPassiveSource(ccSrc, "CC", ccWorkers, opts.queries, timeout, addResult, resultCount)
-		}()
-	} else {
-		logify.Errorf("commoncrawl source not found; skipping commoncrawl workers")
+			start := time.Now()
+			raw, added, queries, failed, lastErr := runPassiveSource(src, label, workers, pause, opts.queries, timeout, addResult, resultCount)
+			stats.record(src.Name(), "passive", queries, failed, raw, added, time.Since(start), lastErr)
+			logify.Infof("[source] %s: %d URL(s) returned, %d new unique, %d/%d quer(ies) failed (%s)",
+				src.Name(), raw, added, failed, queries, time.Since(start).Round(time.Millisecond))
+		}(src, workers, pause, label)
 	}
 	wg.Wait()
 
@@ -162,7 +174,7 @@ func Run(opts *Options) error {
 		}
 	}
 
-	if opts.ActiveEnabled || len(wordlist) > 0 {
+	if opts.ActiveEnabled || len(wordlist) > 0 || !opts.NoWellKnown {
 		perTargetTimeout := timeout
 		if perTargetTimeout <= 0 {
 			perTargetTimeout = 30 * time.Second
@@ -176,12 +188,23 @@ func Run(opts *Options) error {
 		// missed entirely, since every seed was hard-coded to https://.
 		candidates := buildActiveSeedsFromQueries(opts.queries)
 		probeTimeout := min(perTargetTimeout, liveProbeTimeoutCap)
+		seedStart := time.Now()
 		activeSeeds := resolveLiveSeeds(candidates, a*2, probeTimeout)
-		logify.Infof("Started active-seed enumeration: %d/%d host(s) answer HTTP(S) (active=%v, fuzz=%v)",
-			len(activeSeeds), len(candidates), opts.ActiveEnabled, len(wordlist) > 0)
+		logify.Infof("Started active-seed enumeration: %d/%d host(s) answer HTTP(S) (active=%v, fuzz=%v, robots/sitemap=%v)",
+			len(activeSeeds), len(candidates), opts.ActiveEnabled, len(wordlist) > 0, !opts.NoWellKnown)
 
+		seedNew := 0
 		for _, s := range activeSeeds {
-			addResult(s)
+			if addResult(s) {
+				seedNew++
+			}
+		}
+		stats.record("live-hosts", "active", len(candidates), 0, len(activeSeeds), seedNew, time.Since(seedStart), nil)
+
+		// robots.txt + sitemap.xml: a few requests per host, so it runs on
+		// every live host by default (not gated on -active).
+		if !opts.NoWellKnown {
+			runWellKnown(activeSeeds, a, min(perTargetTimeout, 60*time.Second), addResult, stats)
 		}
 
 		if opts.ActiveEnabled {
@@ -194,7 +217,7 @@ func Run(opts *Options) error {
 			}
 			runOverSeeds(activeSeeds, crawlWorkers, perTargetTimeout, "crawl", func(ctx context.Context, seed string) ([]string, error) {
 				return crawl.Enumerate(ctx, seed, opts.IncludeSubdomains, crawlOpts)
-			}, addResult)
+			}, addResult, stats)
 
 			// 2) Headless tool (chromedp)
 			headlessOpts := headless.Options{
@@ -208,7 +231,10 @@ func Run(opts *Options) error {
 			}
 			runOverSeeds(activeSeeds, headlessWorkers, perTargetTimeout, "headless", func(ctx context.Context, seed string) ([]string, error) {
 				return headless.Enumerate(ctx, seed, opts.IncludeSubdomains, headlessOpts)
-			}, addResult)
+			}, addResult, stats)
+		} else {
+			stats.skip("crawl", "active", "disabled (needs -active)")
+			stats.skip("headless", "active", "disabled (needs -active)")
 		}
 
 		// 3) Wordlist fuzzing (path/content discovery), independent of -active
@@ -219,7 +245,9 @@ func Run(opts *Options) error {
 			}
 			runOverSeeds(activeSeeds, max(1, opts.ActiveConcurrency/2), perTargetTimeout, "fuzz", func(ctx context.Context, seed string) ([]string, error) {
 				return fuzz.Enumerate(ctx, seed, wordlist, fuzzOpts)
-			}, addResult)
+			}, addResult, stats)
+		} else {
+			stats.skip("fuzz", "active", "disabled (needs -w wordlist)")
 		}
 
 		logify.Infof("Active-seed enumeration finished. Total unique URLs: %d", resultCount())
@@ -240,12 +268,96 @@ func Run(opts *Options) error {
 		}
 	}
 
+	entries := stats.finalize()
+	logSummary(entries)
+	if opts.StatsFile != "" {
+		if err := writeStatsFile(opts.StatsFile, entries); err != nil {
+			logify.Errorf("Could not write stats file %s: %v", opts.StatsFile, err)
+		}
+	}
+
 	return nil
+}
+
+// runWellKnown collects robots.txt and sitemap.xml URLs from every live seed.
+func runWellKnown(seeds []string, workers int, perSeed time.Duration, add func(string) bool, stats *statsCollector) {
+	if len(seeds) == 0 {
+		stats.record("robots.txt", "active", 0, 0, 0, 0, 0, nil)
+		stats.record("sitemap.xml", "active", 0, 0, 0, 0, 0, nil)
+		return
+	}
+	client := &http.Client{
+		Timeout: min(perSeed, 30*time.Second),
+		Transport: &http.Transport{
+			TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+			MaxIdleConnsPerHost: 2,
+		},
+	}
+	start := time.Now()
+	jobs := make(chan string, len(seeds))
+	for _, s := range seeds {
+		jobs <- s
+	}
+	close(jobs)
+
+	var (
+		wg                                        sync.WaitGroup
+		mu                                        sync.Mutex
+		robotsRaw, robotsNew, smRaw, smNew, hosts int
+	)
+	for i := 0; i < max(1, workers); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for seed := range jobs {
+				ctx, cancel := context.WithTimeout(context.Background(), perSeed)
+				res, _ := wellknown.Enumerate(ctx, client, seed)
+				cancel()
+				rn, sn := 0, 0
+				for _, u := range res.Robots {
+					if add(u) {
+						rn++
+					}
+				}
+				for _, u := range res.Sitemap {
+					if add(u) {
+						sn++
+					}
+				}
+				mu.Lock()
+				robotsRaw += len(res.Robots)
+				robotsNew += rn
+				smRaw += len(res.Sitemap)
+				smNew += sn
+				if len(res.Robots)+len(res.Sitemap) > 0 {
+					hosts++
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	dur := time.Since(start)
+	stats.record("robots.txt", "active", len(seeds), 0, robotsRaw, robotsNew, dur, nil)
+	stats.record("sitemap.xml", "active", len(seeds), 0, smRaw, smNew, dur, nil)
+	logify.Infof("[method] robots.txt/sitemap.xml: %d/%d host(s) published one; robots=%d URL(s) (%d new), sitemap=%d URL(s) (%d new)",
+		hosts, len(seeds), robotsRaw, robotsNew, smRaw, smNew)
 }
 
 // runOverSeeds runs fn over every seed with a bounded worker pool, giving
 // each seed its own timeout, and feeds whatever it finds to add.
-func runOverSeeds(seeds []string, workers int, perSeed time.Duration, label string, fn func(context.Context, string) ([]string, error), add func(string)) {
+func runOverSeeds(seeds []string, workers int, perSeed time.Duration, label string, fn func(context.Context, string) ([]string, error), add func(string) bool, stats *statsCollector) {
+	start := time.Now()
+	var (
+		statMu                  sync.Mutex
+		raw, added, failedSeeds int
+		lastErr                 error
+	)
+	defer func() {
+		stats.record(label, "active", len(seeds), failedSeeds, raw, added, time.Since(start), lastErr)
+		logify.Infof("[method] %s: %d seed(s), %d URL(s) found, %d new unique, %d seed(s) errored (%s)",
+			label, len(seeds), raw, added, failedSeeds, time.Since(start).Round(time.Millisecond))
+	}()
 	if len(seeds) == 0 {
 		return
 	}
@@ -266,9 +378,20 @@ func runOverSeeds(seeds []string, workers int, perSeed time.Duration, label stri
 				cancel()
 				// Partial results (e.g. a crawl cut short by its timeout)
 				// are still real URLs -- keep them even on error.
+				n := 0
 				for _, u := range found {
-					add(u)
+					if add(u) {
+						n++
+					}
 				}
+				statMu.Lock()
+				raw += len(found)
+				added += n
+				if err != nil {
+					failedSeeds++
+					lastErr = err
+				}
+				statMu.Unlock()
 				if err != nil {
 					logify.Errorf("%s failed for %s: %v", label, seed, err)
 				}
@@ -290,27 +413,44 @@ func runOverSeeds(seeds []string, workers int, perSeed time.Duration, label stri
 // fallback keeps the old behaviour's one advantage: a root with so much
 // archived data that its single query times out still gets covered piece
 // by piece.
-func runPassiveSource(src scraper.Source, label string, workers int, queries []string, timeout time.Duration, add func(string), total func() int) {
+func runPassiveSource(src scraper.Source, label string, workers int, pause time.Duration, queries []string, timeout time.Duration, add func(string) bool, total func() int) (raw, added, queried, failedCount int, lastErr error) {
 	roots, children := collapseQueries(queries)
 	logify.Infof("[%s] Querying %d root domain(s) covering %d input host(s)", label, len(roots), len(queries))
 
-	failed := runPassiveQueries(src, label, workers, roots, timeout, add, total)
+	r := runPassiveQueries(src, label, workers, pause, roots, timeout, add, total)
+	raw, added, queried, lastErr = r.raw, r.added, len(roots), r.lastErr
+	failedCount = len(r.failed)
 
 	var retry []string
-	for _, r := range failed {
-		retry = append(retry, children[r]...)
+	for _, f := range r.failed {
+		retry = append(retry, children[f]...)
 	}
 	if len(retry) > 0 {
-		logify.Infof("[%s] %d root quer(ies) failed; falling back to %d individual subdomain quer(ies)", label, len(failed), len(retry))
-		runPassiveQueries(src, label, workers, retry, timeout, add, total)
+		logify.Infof("[%s] %d root quer(ies) failed; falling back to %d individual subdomain quer(ies)", label, len(r.failed), len(retry))
+		r2 := runPassiveQueries(src, label, workers, pause, retry, timeout, add, total)
+		raw += r2.raw
+		added += r2.added
+		queried += len(retry)
+		failedCount += len(r2.failed)
+		if r2.lastErr != nil {
+			lastErr = r2.lastErr
+		}
 	}
+	return raw, added, queried, failedCount, lastErr
+}
+
+type passiveResult struct {
+	raw, added int
+	failed     []string
+	lastErr    error
 }
 
 // runPassiveQueries runs src.Search for every query with a bounded worker
 // pool and returns the queries that failed.
-func runPassiveQueries(src scraper.Source, label string, workers int, queries []string, timeout time.Duration, add func(string), total func() int) []string {
+func runPassiveQueries(src scraper.Source, label string, workers int, pause time.Duration, queries []string, timeout time.Duration, add func(string) bool, total func() int) passiveResult {
+	var res passiveResult
 	if len(queries) == 0 {
-		return nil
+		return res
 	}
 	jobs := make(chan string, len(queries))
 	for _, q := range queries {
@@ -331,7 +471,7 @@ func runPassiveQueries(src scraper.Source, label string, workers int, queries []
 			first := true
 			for q := range jobs {
 				if !first {
-					time.Sleep(passiveQueryPause)
+					time.Sleep(pause)
 				}
 				first = false
 
@@ -340,22 +480,31 @@ func runPassiveQueries(src scraper.Source, label string, workers int, queries []
 				urls, err := src.Search(ctx, q, client)
 				cancel()
 
+				n := 0
 				for _, u := range urls {
-					add(u)
+					if add(u) {
+						n++
+					}
 				}
+				failedMu.Lock()
+				res.raw += len(urls)
+				res.added += n
 				if err != nil {
-					logify.Errorf("[%s-W%02d] %s failed for %s: %v", label, id, src.Name(), q, err)
-					failedMu.Lock()
 					failed = append(failed, q)
-					failedMu.Unlock()
+					res.lastErr = err
+				}
+				failedMu.Unlock()
+				if err != nil {
+					logify.Errorf("[%s-W%02d] %s failed for %s (%d partial URL(s) kept): %v", label, id, src.Name(), q, len(urls), err)
 					continue
 				}
-				logify.Infof("[%s-W%02d] Done %s (%d URL(s)). Total unique URLs so far: %d", label, id, q, len(urls), total())
+				logify.Infof("[%s-W%02d] Done %s (%d URL(s), %d new). Total unique URLs so far: %d", label, id, q, len(urls), n, total())
 			}
 		}(i + 1)
 	}
 	wg.Wait()
-	return failed
+	res.failed = failed
+	return res
 }
 
 // collapseQueries normalizes queries to bare hostnames (dropping any :port,

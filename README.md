@@ -159,11 +159,15 @@ Performs WHOIS lookups to gather:
 The pipeline that ties every tool above together into one command. It isn't a recon engine of
 its own -- it's an orchestrator that runs the other standalone tools in this repo as
 subprocesses, one after another against the same target, feeding each stage's output into the
-next: **SubEnum → (vhosts) → (portScanner) → URLEnum → jsAnalyzer**. Give it a domain (or a
-file of domains) and it enumerates subdomains, optionally discovers virtual hosts and scans
-ports, enumerates URLs on whatever was found, and scans the discovered `.js` files for
-secrets -- checkpointing progress after every stage so an interrupted run can be resumed
-exactly where it left off. See [Module Usage Details](#-module-usage-details) below for the
+next: **SubEnum → (vhosts) → DNS → takeover check → 403 → (portScanner) → HTTP probe →
+URLEnum → jsAnalyzer → URL intel**. Give it a domain (or a file of domains) and it enumerates
+subdomains, optionally discovers virtual hosts and scans ports, resolves everything, flags
+subdomain-takeover candidates, fingerprints every live web service, enumerates URLs (archives,
+urlscan, OTX, VirusTotal, robots.txt, sitemap.xml, crawling), analyzes every `.js` file
+(secrets, endpoints, buckets, npm packages, hidden subdomains) and sorts URLs into
+parameter / vulnerability-class / sensitive-file lists -- logging how many results every
+source produced, and checkpointing progress after every stage so an interrupted run can be
+resumed exactly where it left off. `oneclick -d example.com -full` runs everything. See [Module Usage Details](#-module-usage-details) below for the
 full pipeline walkthrough and every flag.
 
 ---
@@ -300,8 +304,50 @@ many bundled/minified files shows up as one entry, not one per file. Any other c
 `-subdomains`/`-cloud`/`-endpoints`/`-params`/`-npm`/`-secrets` keeps the original one-entry-
 per-URL shape (`secret_matches` included per URL, alongside whatever else was found there).
 ### oneClick (one command recon pipeline)
-Runs subdomain enumeration, URL enumeration, and JS secret scanning back to back with a
-single command — no need to juggle each tool's flags or pipe files between them by hand.
+Runs the whole recon process -- subdomain enumeration, vhost discovery, DNS resolution,
+subdomain takeover checks, 403 detection, port scanning, HTTP probing, URL enumeration, JS
+analysis and URL intelligence -- back to back with a single command, and reports how many
+results every single source and method produced so a silently broken source can't go
+unnoticed.
+
+**One click, nothing missed:**
+```bash
+oneclick -d example.com -full
+```
+`-full` (alias `-all`) turns on every discovery technique: `-active -mutations -fuzz-subs
+-fuzz-urls -vhost -port-scan`. Each can still be tuned with its own flag (`-ports`, `-sw`/`-uw`,
+`-t`/`-ut`, `-c`...). Without `-full`, the default run is fast and passive-first, but the
+cheap, high-value stages below always run.
+
+**API keys -- configure once.** 44 of SubEnum's sources need a key (most have a free tier).
+Copy the entries you have from `SubEnum/cmd/subenum/config.example.yaml` into
+`SubEnum/cmd/subenum/config.yaml`. oneClick points URLEnum at that same file, so its
+VirusTotal / AlienVault OTX / urlscan sources use the same keys (URLEnum's own
+`URLEnum/cmd/URLEnum/config.yaml` still works and wins if both have a key). Placeholder
+values from the template (`YOUR_KEY`, `API_ID:API_SECRET`...) are ignored, never sent.
+
+**Results per source (`source_stats.txt`).** Every passive source and every active method
+(zone transfer, brute-force, permutations, vhost, DNS, takeover check, 403 probe, port scan,
+HTTP probe, robots.txt, sitemap.xml, crawl, headless, fuzzing, JS analysis, URL intel)
+reports:
+
+| column | meaning |
+|---|---|
+| `raw` | everything the source returned |
+| `valid` | usable, in-scope results |
+| `new` | results no earlier source had already found |
+| `status` | `ok`, `partial` (some queries failed), `empty` (ran, returned nothing), `error` (failed), `none` (a check that found nothing -- normal), `skipped` (no API key / technique not enabled) |
+
+The table is printed at the end of the run, saved as `source_stats.txt` and
+`source_stats.json`, and appended to `oneclick.log`; after SubEnum and URLEnum finish, a
+one-line digest (`per source: crtsh=15 rapiddns=20 ...` / `returned nothing / failed (retest):
+...`) is printed right away. Each sub-tool also logs one `[source]` line per source per query
+and a `[stats]` summary into the log. Sources that ran but returned 0 results, or failed, are
+listed under `RETEST` with their last error -- e.g. `HTTP 403 from www.shodan.io`, `HTTP 429`,
+`no such host`, a JSON parse error. A source that ignores HTTP status codes no longer looks like
+"0 subdomains": a 0-result run that hit a 4xx/5xx is reported as that error. Transient
+failures get one automatic retry, and results a source returned before failing (e.g.
+pagination cut off by a rate limit) are kept.
 
 **Install once, run from any folder.** From the repo root:
 ```bash
@@ -316,7 +362,8 @@ installed), so keep the clone where it is -- if you move it, re-run the install 
 
 Without installing, the same flags work via `go run .` from `oneClick/cmd/oneclick`:
 ```bash
-go run . -d example.com                    # passive, fast (default)
+go run . -d example.com                    # passive-first, fast (default)
+go run . -d example.com -full              # everything on -- the "don't miss anything" run
 go run . -f domains.txt                    # same, for a list of domains
 go run . -d example.com -active            # deeper: zone transfer, crawling, headless browsing
 go run . -d example.com -fuzz-subs         # wordlist-based subdomain DNS brute-force
@@ -352,37 +399,71 @@ terminal, rather than just appearing there the way a single in-process tool's wo
 2. **Wordlist prep** -- only when `-fuzz-subs`, `-fuzz-urls`, or `-vhost` is set. Downloads and
    caches the relevant SecLists wordlist into `oneClick/wordlists/` on first use (or uses
    `-sw`/`-uw` if given, skipping the download).
-3. **Stage 1/3 -- Subdomain enumeration.** Runs `SubEnum` against `input_domains.txt`: passive
-   sources always, plus DNS zone transfer with `-active`, DNS brute-force with `-fuzz-subs`,
-   and alterx permutation guessing with `-mutations`, any combination of them. Results are
-   sanitized, deduped, and merged into `subdomains.txt` alongside the original seed domain(s).
-4. **Virtual-host discovery** -- only with `-vhost`. Runs `vhosts`' fuzzing mode: every
+3. **[1/11] Subdomain enumeration.** Runs `SubEnum` against `input_domains.txt`: ~64
+   passive sources always (every keyed source with a key in `config.yaml`, every free one),
+   plus DNS zone transfer with `-active`, DNS brute-force with `-fuzz-subs`, and alterx
+   permutation guessing with `-mutations`, any combination of them. Results are sanitized,
+   deduped, and merged into `subdomains.txt` alongside the original seed domain(s). Per-source
+   counts go to `stats/subenum.json`.
+4. **[2/11] Virtual-host discovery** -- only with `-vhost`/`-full`. Runs `vhosts`' fuzzing mode: every
    subdomain-wordlist candidate is sent as the `Host` header to each target, keeping the TCP
    connection fixed, and a candidate is kept only once it's confirmed -- against a live control
    probe in the same DNS zone, taken at that same moment -- to be genuinely different from what
    an unrecognized name gets right now. Discovered vhosts go to `vhost_subdomains.txt` and are
    merged into `subdomains.txt`; hosts that exist but come back with their own, genuinely
    distinct 403 go to `vhost_403.txt`.
-5. **403 check** -- always runs, regardless of which flags above were used. Every subdomain
+5. **[3/11] DNS resolution** -- always. Resolves every subdomain (A/AAAA/CNAME): `resolved.txt`
+   (`host  ip,ip  [CNAME target]`), `ips.txt` (unique IPs -- feed them to your own port
+   scanner / Shodan), `cnames.txt`, and `unresolved.txt` (stale names that no longer resolve,
+   with the reason). Also records each root domain's NS / MX / TXT / DMARC records in
+   `dns_records.txt` (SPF includes and verification tokens reveal SaaS vendors in use).
+6. **[4/11] Subdomain takeover check** -- always. Every host with a CNAME is checked against
+   ~45 services from the can-i-take-over-xyz research (S3, GitHub Pages, Heroku, Azure,
+   Shopify, Fastly, Zendesk, Vercel, Netlify...): a CNAME target that is NXDOMAIN on a service
+   where the name can be registered, or the service's "nothing here / unclaimed" page, is
+   written to `takeovers.txt` (`[HIGH]`/`[MEDIUM]`) and shown in the terminal. Every dangling
+   CNAME (target NXDOMAIN), known service or not, goes to `dangling_cnames.txt`. Leads to
+   confirm by hand.
+7. **[5/11] 403 check** -- always runs, regardless of which flags above were used. Every subdomain
    known so far (from every source above) is probed directly, on its own hostname, for a 403
    Forbidden response. Only a 403 that's genuinely distinct from whatever the overwhelming
    majority of other 403s on this run look like is kept -- a WAF/CDN 403-ing every request
    indiscriminately, or upstream over-collection, would otherwise flood this with noise rather
    than signal. Combined with vhost's own `vhost_403.txt` findings and deduped, the result
    becomes `403.txt`, which is merged into `subdomains.txt`.
-6. **Port scan** -- only with `-port-scan`, `-all-ports`, or `-ports`. Runs `portScanner`
+8. **[6/11] Port scan** -- only with `-port-scan`, `-all-ports`, `-ports` or `-full`. Runs `portScanner`
    (TCP-connect) against every subdomain known so far. Only "notable" open ports (not
    80/443/8080/8443, already covered by every web-facing stage here) are kept: written to
    `ports.txt`, and merged into `subdomains.txt` as `host:port` so URL enumeration targets that
    exact port too, not just the default web ports.
-7. **Stage 2/3 -- URL enumeration.** Runs `URLEnum` against the final `subdomains.txt`: passive
-   sources always, plus crawling and headless-browser rendering with `-active`, and
-   path/content wordlist fuzzing with `-fuzz-urls`. Every URL found is deduped and written to
-   `urls.txt`.
-8. **Stage 3/3 -- JS secret scanning.** Filters `urls.txt` down to `.js` files (`js_urls.txt`);
-   if any were found, runs `jsAnalyzer` against them to extract secrets, written grouped by
-   secret (not by URL) to `secrets.json`.
-9. **Categorize.** Scans the final `subdomains.txt` and `urls.txt` for names that point at
+9. **[7/11] HTTP probing** -- always (httpx-style). Requests every host (and `host:port`) over
+   HTTPS and HTTP: `live_hosts.txt` (every base URL that answered), `http_probe.txt`
+   (`url [status] [title] [server:...] [tech:...] [len:...] [-> redirect]`) and
+   `http_probe.json`. Technology hints cover CDNs/WAFs (Cloudflare, Akamai, CloudFront,
+   Imperva...), servers, frameworks (PHP, ASP.NET, Java, Laravel, Django, Next.js...), CMSs
+   and high-value apps (Jenkins, GitLab, Grafana, Kibana, Jira, Swagger UI, GraphiQL,
+   phpMyAdmin, Spring Boot error pages, directory listings...). Every in-scope `<script src>`
+   on the probed pages (after up to 3 redirects) is saved to `probe_scripts.txt` and fed to JS
+   analysis -- so JS files get analyzed even without `-active` crawling.
+10. **[8/11] URL enumeration.** Runs `URLEnum` against the final `subdomains.txt`: passive
+   sources always -- Wayback Machine, Common Crawl, urlscan.io (no key needed), AlienVault OTX
+   and VirusTotal (with keys) -- plus `robots.txt` (every Allow/Disallow path) and
+   `sitemap.xml` (including nested sitemap indexes and `Sitemap:` lines from robots.txt) on
+   every live host, crawling and headless-browser rendering with `-active`, and path/content
+   wordlist fuzzing with `-fuzz-urls`. Every URL found is deduped and written to `urls.txt`.
+   Per-source counts go to `stats/urlenum.json`.
+11. **[9/11] JS analysis.** Filters `urls.txt` down to `.js` files (`js_urls.txt`) and runs
+   `jsAnalyzer` once over all of them (`js_analysis.json`, per file). From that:
+   `secrets.json` (grouped by secret, not by URL, as before), `js_endpoints.txt`,
+   `js_params.txt`, `cloud_buckets.txt` (S3/GCS/Azure), `npm_packages.txt` (dependency-confusion
+   candidates) and `js_subdomains.txt` -- in-scope subdomains referenced only from JS, which
+   no earlier stage saw (also added to `subdomains.txt`; re-run or check them manually).
+12. **[10/11] URL intelligence** -- offline analysis of `urls.txt`: `params.txt` (every
+   parameter name), `urls_with_params.txt`, `gf/{xss,ssrf,sqli,lfi,redirect,rce,idor,ssti,debug}.txt`
+   (URLs whose parameter names suggest that vulnerability class, after the gf patterns),
+   `sensitive_files.txt` (backups, dumps, archives, configs, keys, `.git`/`.env`, actuator,
+   swagger, phpinfo...) and `documents.txt` (pdf/doc/xls/csv...).
+13. **[11/11] Categorize.** Scans the final `subdomains.txt` and `urls.txt` for names that point at
    high-value targets and writes two quick-triage lists (hosts first, then URLs):
    - `admin.txt` -- admin interfaces: `admin`/`administrator` anywhere in a word (also
      catching `wp-admin`, `phpmyadmin`, `sysadmin`, `adminer`...), plus `cpanel`, `whm`,
@@ -400,8 +481,11 @@ terminal, rather than just appearing there the way a single in-process tool's wo
    part only (a target named `devcorp.com` doesn't flag every host), and URLs on their host,
    path and query-parameter *names*. A target can appear in more than one file (`dev-api.example.com`
    is in both `dev.txt` and `api.txt`). All three files are always regenerated, including on resume.
-10. **Summary.** Writes `SUMMARY.txt` -- counts and file paths for everything above -- and
-   prints it to the terminal.
+14. **Results per source.** Merges `stats/*.json` into `source_stats.txt`/`.json` (see
+   above) and prints the table.
+15. **Summary.** Writes `SUMMARY.txt` -- counts and file paths for everything above, plus how
+   many sources returned results / came back empty / failed / were skipped -- and prints it
+   to the terminal.
 
 Every host merged into `subdomains.txt` -- from SubEnum, vhost discovery, the 403 probe or the
 port scan -- must be one of the input targets or a subdomain of one; anything else a passive

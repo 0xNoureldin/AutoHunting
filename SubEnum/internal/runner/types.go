@@ -22,4 +22,8 @@ type Options struct {
 	// ActiveEnabled. Off by default: it's a separate opt-in technique, not
 	// implied by -active.
 	Mutations bool
+
+	// StatsFile, when set, receives a JSON report of how many results every
+	// source and active method produced (see stats.go).
+	StatsFile string
 }

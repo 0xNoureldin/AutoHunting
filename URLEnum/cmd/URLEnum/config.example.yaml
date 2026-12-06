@@ -1,0 +1,15 @@
+# API keys for URLEnum's passive URL sources. Copy what you have into
+# config.yaml next to this file. When URLEnum runs from oneClick it also reads
+# SubEnum/cmd/subenum/config.yaml, so keys you already put there are used
+# automatically (keys in this file win if a source is in both).
+#
+# webarchive and commoncrawl need no key. urlscan works without one (lower
+# quota). alienvault and virustotal are skipped without a key -- the run's
+# stats say so.
+config:
+  urlscan:      # optional  https://urlscan.io/user/profile/
+    - YOUR_KEY
+  alienvault:   # free      https://otx.alienvault.com/ -> settings -> API key
+    - YOUR_KEY
+  virustotal:   # free      https://www.virustotal.com/gui/my-apikey
+    - YOUR_KEY

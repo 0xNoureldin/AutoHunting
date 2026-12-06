@@ -20,9 +20,11 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -65,7 +67,11 @@ func fail(format string, a ...any) {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, `%soneClick%s - one command recon pipeline (subdomains -> URLs -> JS secrets)
+	fmt.Fprintf(os.Stderr, `%soneClick%s - one command recon pipeline
+  subdomains -> vhosts -> DNS -> takeover check -> 403 -> ports -> HTTP probe -> URLs -> JS -> URL intel
+
+For the "don't miss anything" run, use -full (every technique on):
+  oneclick -d example.com -full
 
 Install once (from the AutoHunting repo root), then run from any folder:
   go install ./oneClick/cmd/oneclick
@@ -79,6 +85,8 @@ Usage:
   (Or, without installing: "go run ." from oneClick/cmd/oneclick, same flags.)
 
 Options:
+  -full, -all                Turn on every discovery technique: -active -mutations -fuzz-subs
+                              -fuzz-urls -vhost -port-scan. Slowest, most complete run.
   -d, -domain <domain>      Target domain, or comma separated domains
   -f, -file <path>          File with a list of domains, one per line
   -o, -output <dir>         Output directory (default: ./<target>_<timestamp> inside the
@@ -173,6 +181,21 @@ subdomains.txt: a 403 usually means the host exists and is worth a closer look, 
 doesn't exist, so it gets the same downstream treatment (URL enumeration, port scanning) as
 anything else discovered.
 
+Always-on stages (no flag needed): DNS resolution (resolved.txt, ips.txt, cnames.txt,
+unresolved.txt, dns_records.txt), subdomain takeover check (takeovers.txt,
+dangling_cnames.txt), HTTP probing (live_hosts.txt, http_probe.txt/json: status, title,
+server, technologies), robots.txt/sitemap.xml URL collection, JS analysis (secrets.json,
+js_endpoints.txt, js_params.txt, cloud_buckets.txt, npm_packages.txt, js_subdomains.txt) and
+URL intel (params.txt, urls_with_params.txt, gf/{xss,ssrf,sqli,lfi,redirect,rce,idor,ssti,
+debug}.txt, sensitive_files.txt, documents.txt).
+
+Results per source: every passive source and active method reports how many results it
+returned (raw), how many were usable/in scope (valid) and how many nobody else found (new).
+The table is printed at the end of the run and saved to source_stats.txt/.json; sources that
+returned 0 results or failed are flagged RETEST, and keyed sources without an API key are
+listed as skipped. Add API keys once, in SubEnum/cmd/subenum/config.yaml (template:
+config.example.yaml) -- URLEnum reads the same file.
+
 Output highlights (in the output directory, alongside the full per-stage files):
   admin.txt   Every subdomain and URL whose name suggests an admin interface (admin,
               administrator, wp-admin, phpmyadmin, cpanel, dashboard, console, manage...).
@@ -185,6 +208,7 @@ Output highlights (in the output directory, alongside the full per-stage files):
 
 Examples:
   go run . -d example.com
+  go run . -d example.com -full                // everything on
   go run . -f domains.txt -o results/acme
   go run . -d example.com -active -c 20
   go run . -d example.com -active -fuzz-urls -t 30 -ut 600  // short timeout everywhere except URL enumeration
@@ -222,6 +246,7 @@ func run() int {
 	var portsSpec string
 	var subsWordlistOverride, urlsWordlistOverride string
 	var resumeDir string
+	var full bool
 	timeoutSet := false
 	urlTimeoutSet := false
 
@@ -264,6 +289,8 @@ func run() int {
 	fs.BoolVar(&quietStages, "qs", false, "")
 	fs.StringVar(&resumeDir, "resume", "", "")
 	fs.StringVar(&resumeDir, "r", "", "")
+	fs.BoolVar(&full, "full", false, "")
+	fs.BoolVar(&full, "all", false, "")
 	fs.BoolVar(&help, "h", false, "")
 	fs.BoolVar(&help, "help", false, "")
 
@@ -319,6 +346,7 @@ func run() int {
 		quietStages = cfg.QuietStages
 		subsWordlistOverride = cfg.SubsWordlistOverride
 		urlsWordlistOverride = cfg.UrlsWordlistOverride
+		full = cfg.Full
 		outputDir = resumeDir
 	}
 
@@ -367,6 +395,13 @@ func run() int {
 		fail("Go is required but was not found in PATH")
 		return 1
 	}
+	// -full turns on every discovery technique at once: the "don't miss
+	// anything" mode. Each one can still be tuned with its own flags (-ports,
+	// -sw/-uw, -t/-ut...).
+	if full {
+		active, mutations, fuzzSubs, fuzzUrls, vhost, portScan = true, true, true, true, true, true
+	}
+
 	// Passing a custom wordlist is a clear signal of intent, so it enables
 	// the corresponding fuzzing stage even without the -fuzz-subs/-fuzz-urls
 	// flag.
@@ -477,6 +512,7 @@ func run() int {
 			QuietStages:          quietStages,
 			SubsWordlistOverride: subsWordlistOverride,
 			UrlsWordlistOverride: urlsWordlistOverride,
+			Full:                 full,
 		})
 		if err := st.save(); err != nil {
 			fail("Could not write resume state: %v", err)
@@ -578,11 +614,14 @@ func run() int {
 	fmt.Printf("%soneClick recon pipeline%s\n", bold, reset)
 	fmt.Printf("  targets:     %d domain(s)\n", len(rawDomains))
 	fmt.Printf("  mode:        %s\n", mode)
+	fmt.Printf("  full:        %s\n", onOff(full))
 	fmt.Printf("  mutations:   %s\n", onOff(mutations))
 	fmt.Printf("  fuzz subs:   %s\n", wordlistStatus(fuzzSubs, subsWordlist))
 	fmt.Printf("  fuzz urls:   %s\n", wordlistStatus(fuzzUrls, urlsWordlist))
 	fmt.Printf("  vhost:       %s\n", wordlistStatus(vhost, subsWordlist))
 	fmt.Printf("  port scan:   %s\n", portScanStatus(portScan, allPorts, portsSpec))
+	fmt.Printf("  always on:   DNS resolution, takeover check, 403 check, HTTP probe, robots/sitemap,\n")
+	fmt.Printf("               JS analysis, URL intel (params/gf/sensitive files), per-source stats\n")
 	fmt.Printf("  live logs:   %s\n", liveLogsStatus(live, quietStages))
 	fmt.Printf("  concurrency: %d\n", concurrency)
 	fmt.Printf("  timeout:     %ds (normal requests)\n", timeout)
@@ -597,16 +636,54 @@ func run() int {
 	jsPath := filepath.Join(outputDir, "js_urls.txt")
 	secretsPath := filepath.Join(outputDir, "secrets.json")
 	portsPath := filepath.Join(outputDir, "ports.txt")
+	resolvedPath := filepath.Join(outputDir, "resolved.txt")
+	ipsPath := filepath.Join(outputDir, "ips.txt")
+	cnamesPath := filepath.Join(outputDir, "cnames.txt")
+	unresolvedPath := filepath.Join(outputDir, "unresolved.txt")
+	dnsRecordsPath := filepath.Join(outputDir, "dns_records.txt")
+	takeoverPath := filepath.Join(outputDir, "takeovers.txt")
+	danglingPath := filepath.Join(outputDir, "dangling_cnames.txt")
+	liveHostsPath := filepath.Join(outputDir, "live_hosts.txt")
+	probeTxtPath := filepath.Join(outputDir, "http_probe.txt")
+	probeJSONPath := filepath.Join(outputDir, "http_probe.json")
+	probeScriptsPath := filepath.Join(outputDir, "probe_scripts.txt")
+	jsAnalysisPath := filepath.Join(outputDir, "js_analysis.json")
+	jsEndpointsPath := filepath.Join(outputDir, "js_endpoints.txt")
+	jsParamsPath := filepath.Join(outputDir, "js_params.txt")
+	bucketsPath := filepath.Join(outputDir, "cloud_buckets.txt")
+	jsSubsPath := filepath.Join(outputDir, "js_subdomains.txt")
+	npmPath := filepath.Join(outputDir, "npm_packages.txt")
+	statsTxtPath := filepath.Join(outputDir, "source_stats.txt")
+	statsJSONPath := filepath.Join(outputDir, "source_stats.json")
+
+	// Per-source/per-method result counts (see stats.go): SubEnum and
+	// URLEnum each write their own report into stats/, oneClick adds its
+	// own stages, and everything is merged into source_stats.txt.
+	statsDir := filepath.Join(outputDir, "stats")
+	if err := os.MkdirAll(statsDir, 0o755); err != nil {
+		fail("Could not create %s: %v", statsDir, err)
+		return 1
+	}
+	stats := loadStageStats(statsDir)
+
+	// API keys are configured once, in SubEnum's config.yaml: URLEnum reads
+	// the same file through this variable (see URLEnum/pkg/scraper), so its
+	// virustotal/alienvault/urlscan sources pick up keys added there.
+	toolEnv = []string{"AUTOHUNTING_SHARED_CONFIG=" + filepath.Join(repoRoot, "SubEnum", "cmd", "subenum", "config.yaml")}
 
 	var activeFlag []string
 	if active {
 		activeFlag = []string{"-active"}
 	}
+	const totalStages = 11
+	stage := func(n int, format string, a ...any) {
+		step("[%d/%d] %s", n, totalStages, fmt.Sprintf(format, a...))
+	}
 
 	// -------------------------------------------------------------------
-	// Stage 1: Subdomain enumeration (SubEnum)
+	// 1. Subdomain enumeration (SubEnum)
 	// -------------------------------------------------------------------
-	step("Stage 1/3: Subdomain enumeration")
+	stage(1, "Subdomain enumeration (passive sources%s)", subEnumExtras(active, fuzzSubs && subsWordlist != "", mutations))
 	subEnumRC := 0
 	if st.Completed.Subdomains {
 		ok("Already completed (resumed), skipping")
@@ -624,6 +701,7 @@ func run() int {
 			"-o", subsPath,
 			"-c", strconv.Itoa(subEnumConcurrency),
 			"-timeout", strconv.Itoa(timeout),
+			"-stats", filepath.Join(statsDir, "subenum.json"),
 		}, activeFlag...)
 		// subsWordlist is also prepared for -vhost alone, which must NOT
 		// imply SubEnum's own DNS brute-force -- only pass -w through when
@@ -655,28 +733,35 @@ func run() int {
 	} else {
 		ok("Found %d unique subdomain(s) -> %s", subsCount, subsPath)
 	}
+	printToolStats(filepath.Join(statsDir, "subenum.json"))
 
-	// Virtual host discovery: subdomains found via DNS (passive sources,
-	// brute-force, permutation) all require a DNS record to exist. A vhost
-	// that's only routed by the server's own config (nginx/Apache/an LB)
-	// has no such record and is invisible to every technique above. This
-	// probes the target(s) directly over HTTP(S) with the Host header
-	// swapped to each wordlist candidate, keeping the same connection
-	// target throughout -- the same effect as pinning the domain to an IP
-	// in /etc/hosts and fuzzing the Host header, without touching system
-	// DNS config.
+	// -------------------------------------------------------------------
+	// 2. Virtual host discovery (-vhost)
+	// -------------------------------------------------------------------
+	// Subdomains found via DNS (passive sources, brute-force, permutation)
+	// all require a DNS record to exist. A vhost that's only routed by the
+	// server's own config (nginx/Apache/an LB) has no such record and is
+	// invisible to every technique above. This probes the target(s)
+	// directly over HTTP(S) with the Host header swapped to each wordlist
+	// candidate, keeping the same connection target throughout -- the same
+	// effect as pinning the domain to an IP in /etc/hosts and fuzzing the
+	// Host header, without touching system DNS config.
 	vhostCount, vhostForbiddenCount := 0, 0
 	if vhost {
+		stage(2, "Virtual host discovery")
 		if st.Completed.Vhost {
 			vhostCount = countNonEmptyLines(vhostSubsPath)
 			vhostForbiddenCount = countNonEmptyLines(vhostForbiddenPath)
 			subsCount = countNonEmptyLines(subsPath)
 			ok("Already completed (resumed), skipping: %d vhost(s), %d 403(s)", vhostCount, vhostForbiddenCount)
 		} else {
+			start := time.Now()
 			var vhostRC int
 			vhostRC, vhostCount, vhostForbiddenCount = runVhostFuzz(repoRoot, rawDomains, subsWordlist, subsPath, vhostSubsPath, vhostForbiddenPath, concurrency, timeout, logFile, stageLive)
 			subsCount = countNonEmptyLines(subsPath)
+			var vhErr error
 			if vhostRC != 0 {
+				vhErr = fmt.Errorf("vhoster exited with code %d (see oneclick.log)", vhostRC)
 				warn("vhost discovery exited with an error (see %s)", logPath)
 			} else if vhostCount == 0 {
 				ok("No vhosts discovered")
@@ -686,10 +771,15 @@ func run() int {
 			if vhostForbiddenCount > 0 {
 				ok("%d candidate(s) returned a distinct 403 Forbidden -> %s", vhostForbiddenCount, vhostForbiddenPath)
 			}
+			stats.found("vhost", "vhost-fuzz", vhostCount, time.Since(start), vhErr)
+			stats.found("vhost", "vhost-403", vhostForbiddenCount, time.Since(start), vhErr)
 			if err := st.markDone(func(c *completedPhases) { c.Vhost = true }); err != nil {
 				warn("Could not save resume state: %v", err)
 			}
 		}
+	} else {
+		stage(2, "Virtual host discovery -- off (enable with -vhost or -full)")
+		stats.skip("vhost", "vhost-fuzz", "disabled (needs -vhost or -full)")
 	}
 	// Always leave vhost_subdomains.txt and vhost_403.txt in place (empty
 	// if -vhost wasn't used or nothing was found), so they're reliable
@@ -697,10 +787,77 @@ func run() int {
 	touchFile(vhostSubsPath)
 	touchFile(vhostForbiddenPath)
 
-	// 403 detection across every discovered subdomain so far (always
-	// runs, regardless of which discovery techniques were used): a direct
-	// probe of the confirmed subdomain list, on each host's own name.
-	// Being a confirmed, real subdomain doesn't guarantee its 403 is
+	// -------------------------------------------------------------------
+	// 3. DNS resolution + zone records (always)
+	// -------------------------------------------------------------------
+	// Splits the subdomain list into hosts that resolve right now (and to
+	// which IPs/CNAMEs) and stale names, and records the root domains'
+	// NS/MX/TXT/DMARC records (SaaS verification tokens and SPF includes
+	// regularly reveal third-party services in use).
+	stage(3, "DNS resolution (A/AAAA/CNAME) and zone records")
+	var dnsResults []hostDNS
+	resolvedCount, ipsCount, cnameCount := 0, 0, 0
+	{
+		start := time.Now()
+		hosts, _ := readLines(subsPath)
+		dnsResults = resolveAll(hosts, concurrency)
+		resolved, ips, cnames, unresolved := dnsOutputs(dnsResults)
+		_ = writeLines(resolvedPath, resolved)
+		_ = writeLines(ipsPath, ips)
+		_ = writeLines(cnamesPath, cnames)
+		_ = writeLines(unresolvedPath, unresolved)
+		resolvedCount, ipsCount, cnameCount = len(resolved), len(ips), len(cnames)
+		var dnsErr error
+		if len(dnsResults) > 0 && resolvedCount == 0 {
+			dnsErr = fmt.Errorf("none of %d host(s) resolved -- check DNS connectivity", len(dnsResults))
+		}
+		stats.set("dns", "resolve", resolvedCount, time.Since(start), dnsErr)
+		stats.found("dns", "cname", cnameCount, time.Since(start), nil)
+		ok("%d/%d host(s) resolve (%d unique IP(s), %d CNAME(s)) -> %s, %s, %s; %d stale -> %s",
+			resolvedCount, len(dnsResults), ipsCount, cnameCount, resolvedPath, ipsPath, cnamesPath, len(unresolved), unresolvedPath)
+
+		recStart := time.Now()
+		records, recErr := rootDNSRecords(rawDomains)
+		_ = writeLines(dnsRecordsPath, records)
+		recCount := len(records) - len(rawDomains) // minus the "# root" headers
+		stats.set("dns", "zone-records", recCount, time.Since(recStart), recErr)
+		if recErr != nil {
+			warn("DNS record lookups failed: %v", recErr)
+		}
+		ok("%d NS/MX/TXT/DMARC record(s) for the root domain(s) -> %s", recCount, dnsRecordsPath)
+	}
+
+	// -------------------------------------------------------------------
+	// 4. Subdomain takeover check (always)
+	// -------------------------------------------------------------------
+	stage(4, "Subdomain takeover check (dangling CNAMEs, unclaimed-service fingerprints)")
+	takeoverCount, danglingCount := 0, 0
+	{
+		start := time.Now()
+		candidates, dangling := checkTakeovers(dnsResults, concurrency, timeout)
+		_ = writeLines(takeoverPath, candidates)
+		_ = writeLines(danglingPath, dangling)
+		takeoverCount, danglingCount = len(candidates), len(dangling)
+		stats.found("takeover", "fingerprints", takeoverCount, time.Since(start), nil)
+		stats.found("takeover", "dangling-cname", danglingCount, time.Since(start), nil)
+		if takeoverCount > 0 {
+			fmt.Printf("%s[!!]%s %d possible subdomain takeover(s) -> %s\n", red, reset, takeoverCount, takeoverPath)
+			for _, c := range candidates[:min(len(candidates), 10)] {
+				fmt.Printf("     %s\n", c)
+			}
+		} else {
+			ok("No takeover candidates among %d CNAME(s)", cnameCount)
+		}
+		if danglingCount > 0 {
+			ok("%d dangling CNAME(s) (target NXDOMAIN) -> %s", danglingCount, danglingPath)
+		}
+	}
+
+	// -------------------------------------------------------------------
+	// 5. 403 detection (always)
+	// -------------------------------------------------------------------
+	// A direct probe of the confirmed subdomain list, on each host's own
+	// name. Being a confirmed, real subdomain doesn't guarantee its 403 is
 	// host-specific signal, though -- a WAF/CDN can 403 every request
 	// indiscriminately, and upstream over-collection (e.g. wildcard DNS
 	// making unrelated brute-force words all resolve) can hand this stage
@@ -714,13 +871,14 @@ func run() int {
 	// subdomains.txt so a 403-gated host gets the same downstream
 	// treatment as anything else discovered -- a 403 usually means the
 	// host exists and is worth a closer look, not that it doesn't exist.
-	step("Checking for 403 Forbidden across all subdomains")
+	stage(5, "Checking for 403 Forbidden across all subdomains")
 	forbiddenCount := 0
 	if st.Completed.Forbidden {
 		forbiddenCount = countNonEmptyLines(forbiddenPath)
 		subsCount = countNonEmptyLines(subsPath)
 		ok("Already completed (resumed), skipping: %d 403(s)", forbiddenCount)
 	} else {
+		start := time.Now()
 		vhostForbidden, err := readLines(vhostForbiddenPath)
 		if err != nil && !os.IsNotExist(err) {
 			warn("Could not read %s: %v", vhostForbiddenPath, err)
@@ -746,43 +904,54 @@ func run() int {
 		} else {
 			ok("No 403 Forbidden responses found")
 		}
+		stats.found("403", "403-probe", len(directForbidden), time.Since(start), nil)
 		if err := st.markDone(func(c *completedPhases) { c.Forbidden = true }); err != nil {
 			warn("Could not save resume state: %v", err)
 		}
 	}
 	touchFile(forbiddenPath)
 
-	// Port scanning (optional, off by default): a TCP-connect scan across
-	// every discovered subdomain (including any found via vhost
-	// discovery). Catches non-web services and non-standard ports that
-	// URL enumeration, which only ever looks at http(s) endpoints, would
-	// never see. Only "notable" ports (not 80/443/8080/8443, the common
-	// web ports already covered elsewhere) are kept, and merged into
-	// subdomains.txt as host:port so URL enumeration also targets that
-	// specific port.
+	// -------------------------------------------------------------------
+	// 6. Port scanning (-port-scan)
+	// -------------------------------------------------------------------
+	// A TCP-connect scan across every discovered subdomain (including any
+	// found via vhost discovery). Catches non-web services and
+	// non-standard ports that URL enumeration, which only ever looks at
+	// http(s) endpoints, would never see. Only "notable" ports (not
+	// 80/443/8080/8443, the common web ports already covered elsewhere)
+	// are kept, and merged into subdomains.txt as host:port so URL
+	// enumeration also targets that specific port.
 	portsCount := 0
 	portScanRC := 0
 	if portScan {
-		step("Port scanning")
+		stage(6, "Port scanning (%s)", portScanStatus(portScan, allPorts, portsSpec))
 		if st.Completed.PortScan {
 			portsCount = countNonEmptyLines(portsPath)
 			subsCount = countNonEmptyLines(subsPath)
 			ok("Already completed (resumed), skipping: %d notable open port(s)", portsCount)
 		} else {
+			start := time.Now()
 			var totalPorts int
 			portScanRC, totalPorts, portsCount = runPortScan(repoRoot, subsPath, portsPath, portsSpec, allPorts, concurrency, timeout, logFile, stageLive)
 			subsCount = countNonEmptyLines(subsPath)
+			var psErr error
 			if portScanRC != 0 {
+				psErr = fmt.Errorf("portScanner exited with code %d (see oneclick.log)", portScanRC)
 				warn("portScanner exited with an error (see %s)", logPath)
 			} else if portsCount == 0 {
 				ok("No notable open ports found (%d total, all on 80/443/8080/8443)", totalPorts)
 			} else {
 				ok("Found %d notable open port(s) (%d total) -> %s (merged into %s, now %d total)", portsCount, totalPorts, portsPath, subsPath, subsCount)
 			}
+			stats.set("ports", "open-ports", totalPorts, time.Since(start), psErr)
+			stats.found("ports", "notable-ports", portsCount, time.Since(start), psErr)
 			if err := st.markDone(func(c *completedPhases) { c.PortScan = true }); err != nil {
 				warn("Could not save resume state: %v", err)
 			}
 		}
+	} else {
+		stage(6, "Port scanning -- off (enable with -port-scan or -full)")
+		stats.skip("ports", "open-ports", "disabled (needs -port-scan or -full)")
 	}
 	// Always leave ports.txt in place (empty if -port-scan wasn't used or
 	// nothing notable was found), so it's a reliable path to reference
@@ -790,9 +959,54 @@ func run() int {
 	touchFile(portsPath)
 
 	// -------------------------------------------------------------------
-	// Stage 2: URL enumeration (URLEnum)
+	// 7. HTTP probing (always): live web services, titles, tech
 	// -------------------------------------------------------------------
-	step("Stage 2/3: URL enumeration")
+	stage(7, "HTTP probing (live hosts, status, title, server, technologies)")
+	liveCount := 0
+	if st.Completed.Probe {
+		liveCount = countNonEmptyLines(liveHostsPath)
+		ok("Already completed (resumed), skipping: %d live web service(s)", liveCount)
+	} else {
+		start := time.Now()
+		hosts, _ := readLines(subsPath)
+		results := probeHosts(hosts, concurrency, timeout)
+		live, detail, statusCounts, js := probeOutputs(results)
+		_ = writeLines(liveHostsPath, live)
+		_ = writeLines(probeTxtPath, detail)
+		_ = os.WriteFile(probeJSONPath, js, 0o644)
+		liveCount = len(live)
+		// In-scope <script src> files seen on the probed pages: fed into JS
+		// analysis (stage 9) alongside whatever URL enumeration finds.
+		scriptSet := map[string]struct{}{}
+		for _, r := range results {
+			for _, sc := range r.Scripts {
+				if u, err := url.Parse(sc); err == nil && inScope(strings.ToLower(u.Hostname()), scopeRoots) {
+					scriptSet[sc] = struct{}{}
+				}
+			}
+		}
+		scripts := keys(scriptSet)
+		_ = writeLines(probeScriptsPath, scripts)
+		stats.found("http", "script-tags", len(scripts), time.Since(start), nil)
+		ok("%d in-scope <script src> file(s) on live pages -> %s", len(scripts), probeScriptsPath)
+		var prErr error
+		if len(hosts) > 0 && liveCount == 0 {
+			prErr = fmt.Errorf("none of %d host(s) answered HTTP(S)", len(hosts))
+		}
+		stats.set("http", "http-probe", liveCount, time.Since(start), prErr)
+		ok("%d live web service(s) on %d host(s) -> %s (details: %s)", liveCount, len(hosts), liveHostsPath, probeTxtPath)
+		if liveCount > 0 {
+			logf("status codes: %s", formatStatusCounts(statusCounts))
+		}
+		if err := st.markDone(func(c *completedPhases) { c.Probe = true }); err != nil {
+			warn("Could not save resume state: %v", err)
+		}
+	}
+
+	// -------------------------------------------------------------------
+	// 8. URL enumeration (URLEnum)
+	// -------------------------------------------------------------------
+	stage(8, "URL enumeration (wayback, commoncrawl, urlscan, OTX, VirusTotal, robots.txt, sitemap.xml%s)", urlEnumExtras(active, urlsWordlist != ""))
 	urlEnumRC := 0
 	if st.Completed.URLEnum {
 		ok("Already completed (resumed), skipping")
@@ -803,6 +1017,7 @@ func run() int {
 			"-pc", strconv.Itoa(concurrency),
 			"-ac", strconv.Itoa(concurrency * 2),
 			"-timeout", strconv.Itoa(urlTimeout),
+			"-stats", filepath.Join(statsDir, "urlenum.json"),
 		}, activeFlag...)
 		if urlsWordlist != "" {
 			urlEnumArgs = append(urlEnumArgs, "-w", urlsWordlist)
@@ -814,61 +1029,162 @@ func run() int {
 	}
 
 	touchFile(urlsPath)
+	touchFile(probeScriptsPath)
+	// Add the probe's <script src> files to urls.txt (URLEnum rewrites
+	// urls.txt, so this merge happens after it): they're real URLs, and
+	// JS analysis below selects its input from urls.txt.
+	if added, err := mergeLinesInto(probeScriptsPath, urlsPath); err != nil {
+		warn("Could not merge %s into %s: %v", probeScriptsPath, urlsPath, err)
+	} else if added > 0 {
+		logf("added %d <script src> URL(s) from the HTTP probe to %s", added, urlsPath)
+	}
 	urlsCount := countNonEmptyLines(urlsPath)
 	if urlEnumRC != 0 {
 		warn("URLEnum exited with an error (see %s), continuing with %d known URL(s)", logPath, urlsCount)
 	} else {
 		ok("Found %d unique URL(s) -> %s", urlsCount, urlsPath)
 	}
+	printToolStats(filepath.Join(statsDir, "urlenum.json"))
 
 	// -------------------------------------------------------------------
-	// Stage 3: JS secret scanning (jsAnalyzer)
+	// 9. JS analysis (jsAnalyzer): secrets, endpoints, buckets, subdomains
 	// -------------------------------------------------------------------
-	step("Stage 3/3: JS secret scanning")
+	// One pass over every JS file extracts everything at once: secrets
+	// (grouped by value into secrets.json, as before), plus endpoints,
+	// parameter names, cloud buckets, npm package names (dependency-
+	// confusion candidates) and subdomains referenced only from JS.
+	stage(9, "JS analysis (secrets, endpoints, parameters, cloud buckets, subdomains, npm packages)")
 	jsAnalyzerRC := 0
 	var jsCount int
+	var jsf jsFindings
+	jsNewSubs := 0
 	if st.Completed.Secrets {
 		jsCount = countNonEmptyLines(jsPath)
 		ok("Already completed (resumed), skipping -> %s", secretsPath)
+		jsf, _ = parseJSAnalysis(jsAnalysisPath, scopeRoots)
 	} else {
+		start := time.Now()
 		if err := filterJSURLs(urlsPath, jsPath); err != nil {
 			fail("Could not filter JS URLs: %v", err)
 			return 1
 		}
 		jsCount = countNonEmptyLines(jsPath)
 		if jsCount == 0 {
-			warn("No JS files found in URLEnum output, skipping secret scan")
-			if err := os.WriteFile(secretsPath, []byte("[]\n"), 0o644); err != nil {
-				fail("Could not write empty secrets file: %v", err)
-				return 1
-			}
+			warn("No JS files found in URLEnum output, skipping JS analysis")
+			_ = os.WriteFile(jsAnalysisPath, []byte("[]\n"), 0o644)
 		} else {
-			logf("Scanning %d JS file(s) for secrets", jsCount)
+			logf("Analyzing %d JS file(s)", jsCount)
 			jsAnalyzerArgs := []string{
 				"-i", jsPath,
-				"-o", secretsPath,
-				"-only", "secrets",
+				"-o", jsAnalysisPath,
+				"-only", "secrets,endpoints,params,cloud,subdomains,npm",
 				"-c", strconv.Itoa(concurrency),
 				"-timeout", strconv.Itoa(timeout),
 			}
 			jsAnalyzerRC = runGoTool(filepath.Join(repoRoot, "jsAnalyzer", "cmd"), jsAnalyzerArgs, logFile, stageLive)
 			if jsAnalyzerRC != 0 {
 				warn("jsAnalyzer exited with an error (see %s)", logPath)
-			} else {
-				ok("Secret scan results -> %s", secretsPath)
 			}
+		}
+		var parseErr error
+		jsf, parseErr = parseJSAnalysis(jsAnalysisPath, scopeRoots)
+		if parseErr != nil && jsCount > 0 {
+			warn("Could not read %s: %v", jsAnalysisPath, parseErr)
+		}
+		var jsErr error
+		if jsAnalyzerRC != 0 {
+			jsErr = fmt.Errorf("jsAnalyzer exited with code %d (see oneclick.log)", jsAnalyzerRC)
+		}
+		dur := time.Since(start)
+		if jsCount == 0 {
+			stats.skip("js", "js-files", "no .js URLs found by URL enumeration")
+		} else {
+			stats.set("js", "js-files", jsCount, dur, nil)
+			stats.found("js", "secrets", len(jsf.Secrets), dur, jsErr)
+			stats.set("js", "endpoints", len(jsf.Endpoints), dur, jsErr)
+			stats.found("js", "parameters", len(jsf.Params), dur, jsErr)
+			stats.found("js", "cloud-buckets", len(jsf.Buckets), dur, jsErr)
+			stats.found("js", "subdomains", len(jsf.Subdomains), dur, jsErr)
+			stats.found("js", "npm-packages", len(jsf.NpmPkgs), dur, jsErr)
 		}
 		if err := st.markDone(func(c *completedPhases) { c.Secrets = true }); err != nil {
 			warn("Could not save resume state: %v", err)
 		}
 	}
+	{
+		secrets := jsf.Secrets
+		if secrets == nil {
+			secrets = []secretGroup{}
+		}
+		data, _ := json.MarshalIndent(secrets, "", "  ")
+		if err := os.WriteFile(secretsPath, append(data, '\n'), 0o644); err != nil {
+			fail("Could not write %s: %v", secretsPath, err)
+			return 1
+		}
+		_ = writeLines(jsEndpointsPath, jsf.Endpoints)
+		_ = writeLines(jsParamsPath, jsf.Params)
+		_ = writeLines(bucketsPath, jsf.Buckets)
+		_ = writeLines(npmPath, jsf.NpmPkgs)
+		// Subdomains seen only inside JS were never enumerated, probed or
+		// crawled: list them separately (and add them to subdomains.txt)
+		// so they're not lost -- a re-run, or a manual look, covers them.
+		known := map[string]struct{}{}
+		if lines, err := readLines(subsPath); err == nil {
+			for _, l := range lines {
+				known[stripPort(l)] = struct{}{}
+			}
+		}
+		var newSubs []string
+		for _, s := range jsf.Subdomains {
+			if _, ok := known[s]; !ok {
+				newSubs = append(newSubs, s)
+			}
+		}
+		_ = writeLines(jsSubsPath, newSubs)
+		jsNewSubs = len(newSubs)
+		if jsNewSubs > 0 {
+			if err := mergeSanitizedHostsInScope(jsSubsPath, subsPath, scopeRoots); err == nil {
+				subsCount = countNonEmptyLines(subsPath)
+			}
+		}
+		ok("%d distinct secret(s) -> %s", len(jsf.Secrets), secretsPath)
+		ok("%d endpoint(s) -> %s, %d parameter(s) -> %s", len(jsf.Endpoints), jsEndpointsPath, len(jsf.Params), jsParamsPath)
+		ok("%d cloud bucket(s) -> %s, %d npm package(s) -> %s", len(jsf.Buckets), bucketsPath, len(jsf.NpmPkgs), npmPath)
+		if jsNewSubs > 0 {
+			warn("%d subdomain(s) found only in JS (never enumerated/probed) -> %s (added to %s; re-run or check manually)", jsNewSubs, jsSubsPath, subsPath)
+		}
+	}
 
 	// -------------------------------------------------------------------
-	// Categorize: admin.txt / dev.txt / api.txt
+	// 10. URL intelligence: params, gf-style buckets, sensitive files
+	// -------------------------------------------------------------------
+	stage(10, "URL intelligence (parameters, xss/ssrf/sqli/lfi/redirect/rce/idor candidates, sensitive files)")
+	var intelCounts map[string]int
+	{
+		start := time.Now()
+		urls, _ := readLines(urlsPath)
+		intel := analyzeURLs(urls)
+		intelCounts = writeURLIntel(outputDir, intel)
+		dur := time.Since(start)
+		stats.found("intel", "parameters", intelCounts["params.txt"], dur, nil)
+		stats.found("intel", "urls-with-params", intelCounts["urls_with_params.txt"], dur, nil)
+		stats.found("intel", "sensitive-files", intelCounts["sensitive_files.txt"], dur, nil)
+		stats.found("intel", "documents", intelCounts["documents.txt"], dur, nil)
+		ok("%d parameter name(s) -> params.txt, %d URL(s) with parameters -> urls_with_params.txt", intelCounts["params.txt"], intelCounts["urls_with_params.txt"])
+		ok("%d sensitive file(s) -> sensitive_files.txt, %d document(s) -> documents.txt", intelCounts["sensitive_files.txt"], intelCounts["documents.txt"])
+		var gfParts []string
+		for _, c := range sortedKeys(gfPatterns) {
+			gfParts = append(gfParts, fmt.Sprintf("%s=%d", c, intelCounts[filepath.Join("gf", c+".txt")]))
+		}
+		ok("vulnerability-class candidates -> gf/: %s", strings.Join(gfParts, " "))
+	}
+
+	// -------------------------------------------------------------------
+	// 11. Categorize: admin.txt / dev.txt / api.txt
 	// -------------------------------------------------------------------
 	// Always regenerated from the final subdomain and URL lists (cheap, and
 	// keeps the files in sync with whatever a resumed run added).
-	step("Categorizing admin, dev/test and API targets")
+	stage(11, "Categorizing admin, dev/test and API targets")
 	adminPath := filepath.Join(outputDir, "admin.txt")
 	devPath := filepath.Join(outputDir, "dev.txt")
 	apiPath := filepath.Join(outputDir, "api.txt")
@@ -878,31 +1194,56 @@ func run() int {
 	ok("%d API host(s)/URL(s) -> %s", apiCount, apiPath)
 
 	// -------------------------------------------------------------------
+	// Results per source / method
+	// -------------------------------------------------------------------
+	step("Results per source / method")
+	entries := writeStatsReport(statsDir, statsTxtPath, statsJSONPath)
+	report := renderStats(entries)
+	fmt.Print(report)
+	fmt.Fprintf(logFile, "\n%s\n", report)
+	srcOK, srcEmpty, srcFailed, srcSkipped := statsCounts(entries)
+
+	// -------------------------------------------------------------------
 	// Summary
 	// -------------------------------------------------------------------
 	summaryPath := filepath.Join(outputDir, "SUMMARY.txt")
 	summary := fmt.Sprintf(
 		"oneClick recon summary\n"+
-			"target(s):        %s\n"+
-			"mode:              %s\n"+
-			"mutations:         %s\n"+
-			"fuzz subs:         %s\n"+
-			"fuzz urls:         %s\n"+
-			"vhost:             %s\n"+
-			"port scan:         %s\n"+
-			"generated:         %s\n"+
-			"subdomains found:  %d   (%s)\n"+
-			"  ...via vhost:    %d   (%s)\n"+
-			"403 found:         %d   (%s)\n"+
-			"  ...via vhost:    %d   (%s)\n"+
-			"urls found:        %d   (%s)\n"+
-			"js files found:    %d   (%s)\n"+
-			"secrets output:    %s\n"+
-			"notable ports:     %d   (%s)\n"+
-			"admin targets:     %d   (%s)\n"+
-			"dev/test targets:  %d   (%s)\n"+
-			"api targets:       %d   (%s)\n"+
-			"full log:          %s\n",
+			"target(s):          %s\n"+
+			"mode:               %s\n"+
+			"mutations:          %s\n"+
+			"fuzz subs:          %s\n"+
+			"fuzz urls:          %s\n"+
+			"vhost:              %s\n"+
+			"port scan:          %s\n"+
+			"generated:          %s\n"+
+			"subdomains found:   %d   (%s)\n"+
+			"  ...via vhost:     %d   (%s)\n"+
+			"  ...only in JS:    %d   (%s)\n"+
+			"resolving hosts:    %d   (%s)\n"+
+			"unique IPs:         %d   (%s)\n"+
+			"CNAMEs:             %d   (%s)\n"+
+			"TAKEOVER leads:     %d   (%s)\n"+
+			"dangling CNAMEs:    %d   (%s)\n"+
+			"403 found:          %d   (%s)\n"+
+			"  ...via vhost:     %d   (%s)\n"+
+			"notable ports:      %d   (%s)\n"+
+			"live web services:  %d   (%s, details %s)\n"+
+			"urls found:         %d   (%s)\n"+
+			"js files found:     %d   (%s)\n"+
+			"secrets:            %d   (%s)\n"+
+			"js endpoints:       %d   (%s)\n"+
+			"cloud buckets:      %d   (%s)\n"+
+			"npm packages:       %d   (%s)\n"+
+			"parameters:         %d   (params.txt, urls_with_params.txt: %d)\n"+
+			"sensitive files:    %d   (sensitive_files.txt)\n"+
+			"documents:          %d   (documents.txt)\n"+
+			"gf candidates:      %s   (gf/)\n"+
+			"admin targets:      %d   (%s)\n"+
+			"dev/test targets:   %d   (%s)\n"+
+			"api targets:        %d   (%s)\n"+
+			"sources/methods:    %d with results, %d empty, %d failed, %d skipped   (%s)\n"+
+			"full log:           %s\n",
 		strings.Join(rawDomains, ","),
 		modeShort,
 		onOff(mutations),
@@ -913,31 +1254,127 @@ func run() int {
 		time.Now().UTC().Format(time.RFC3339),
 		subsCount, subsPath,
 		vhostCount, vhostSubsPath,
+		jsNewSubs, jsSubsPath,
+		resolvedCount, resolvedPath,
+		ipsCount, ipsPath,
+		cnameCount, cnamesPath,
+		takeoverCount, takeoverPath,
+		danglingCount, danglingPath,
 		forbiddenCount, forbiddenPath,
 		vhostForbiddenCount, vhostForbiddenPath,
+		portsCount, portsPath,
+		liveCount, liveHostsPath, probeTxtPath,
 		urlsCount, urlsPath,
 		jsCount, jsPath,
-		secretsPath,
-		portsCount, portsPath,
+		len(jsf.Secrets), secretsPath,
+		len(jsf.Endpoints), jsEndpointsPath,
+		len(jsf.Buckets), bucketsPath,
+		len(jsf.NpmPkgs), npmPath,
+		intelCounts["params.txt"], intelCounts["urls_with_params.txt"],
+		intelCounts["sensitive_files.txt"],
+		intelCounts["documents.txt"],
+		gfSummary(intelCounts),
 		adminCount, adminPath,
 		devCount, devPath,
 		apiCount, apiPath,
+		srcOK, srcEmpty, srcFailed, srcSkipped, statsTxtPath,
 		logPath,
 	)
 	if err := os.WriteFile(summaryPath, []byte(summary), 0o644); err != nil {
 		fail("Could not write summary: %v", err)
 		return 1
 	}
+	step("Summary")
 	fmt.Print(summary)
 
 	step("Done")
 	fmt.Printf("Results saved in: %s%s%s\n", bold, outputDir, reset)
+	if srcEmpty+srcFailed > 0 {
+		warn("%d source(s)/method(s) returned nothing or failed -- see %s and retest them", srcEmpty+srcFailed, statsTxtPath)
+	}
 
 	if subEnumRC != 0 || urlEnumRC != 0 || jsAnalyzerRC != 0 || portScanRC != 0 {
 		warn("One or more stages reported errors, check %s for details", logPath)
 		return 2
 	}
 	return 0
+}
+
+// toolEnv is added to the environment of every sub-tool run by runGoTool.
+var toolEnv []string
+
+// subEnumExtras / urlEnumExtras describe the optional techniques enabled
+// for a stage, for its banner.
+func subEnumExtras(active, bruteforce, mutations bool) string {
+	var parts []string
+	if active {
+		parts = append(parts, "zone transfer")
+	}
+	if bruteforce {
+		parts = append(parts, "DNS brute-force")
+	}
+	if mutations {
+		parts = append(parts, "permutations")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " + " + strings.Join(parts, " + ")
+}
+
+func urlEnumExtras(active, fuzz bool) string {
+	s := ""
+	if active {
+		s += ", crawling, headless browser"
+	}
+	if fuzz {
+		s += ", path fuzzing"
+	}
+	return s
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func gfSummary(counts map[string]int) string {
+	var parts []string
+	for _, c := range sortedKeys(gfPatterns) {
+		parts = append(parts, fmt.Sprintf("%s=%d", c, counts[filepath.Join("gf", c+".txt")]))
+	}
+	return strings.Join(parts, " ")
+}
+
+// printToolStats prints a one-line-per-source digest of a sub-tool's stats
+// report right after that stage, so empty/broken sources show up in the
+// terminal while the run is still going, not only in the final report.
+func printToolStats(path string) {
+	f, err := readStatsFile(path)
+	if err != nil {
+		return
+	}
+	var good, bad []string
+	for _, e := range f.Entries {
+		switch e.Status {
+		case statOK, statPartial:
+			good = append(good, fmt.Sprintf("%s=%d", e.Source, e.Valid))
+		case statEmpty:
+			bad = append(bad, e.Source+"(0)")
+		case statError:
+			bad = append(bad, e.Source+"(failed)")
+		}
+	}
+	if len(good) > 0 {
+		logf("per source: %s", strings.Join(good, " "))
+	}
+	if len(bad) > 0 {
+		warn("returned nothing / failed (retest): %s", strings.Join(bad, " "))
+	}
 }
 
 // runGoTool runs `go run .` in dir with the given args, sending combined
@@ -949,6 +1386,9 @@ func runGoTool(dir string, args []string, logFile io.Writer, live bool) int {
 	fmt.Fprintf(logFile, "\n--- go run . %s (in %s) ---\n", strings.Join(args, " "), dir)
 	cmd := exec.Command("go", append([]string{"run", "."}, args...)...)
 	cmd.Dir = dir
+	if len(toolEnv) > 0 {
+		cmd.Env = append(os.Environ(), toolEnv...)
+	}
 	out := logFile
 	if live {
 		out = io.MultiWriter(logFile, os.Stdout)
@@ -1258,6 +1698,44 @@ func countNonEmptyLines(path string) int {
 		}
 	}
 	return count
+}
+
+// mergeLinesInto appends to dst every non-empty line of src it doesn't
+// already contain, keeping dst sorted, and returns how many were added.
+func mergeLinesInto(src, dst string) (int, error) {
+	add, err := readLines(src)
+	if err != nil {
+		return 0, err
+	}
+	have, err := readLines(dst)
+	if err != nil && !os.IsNotExist(err) {
+		return 0, err
+	}
+	set := make(map[string]struct{}, len(have))
+	var out []string
+	for _, l := range have {
+		if l = strings.TrimSpace(l); l != "" {
+			if _, ok := set[l]; !ok {
+				set[l] = struct{}{}
+				out = append(out, l)
+			}
+		}
+	}
+	added := 0
+	for _, l := range add {
+		if l = strings.TrimSpace(l); l != "" {
+			if _, ok := set[l]; !ok {
+				set[l] = struct{}{}
+				out = append(out, l)
+				added++
+			}
+		}
+	}
+	if added == 0 {
+		return 0, nil
+	}
+	sort.Strings(out)
+	return added, writeLines(dst, out)
 }
 
 func touchFile(path string) {

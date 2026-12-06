@@ -29,8 +29,11 @@ func (s *Source) Name() string {
 	return "certspotter"
 }
 
+// RequiresAPIKey is false: the CertSpotter issuances API answers without
+// a key (with a low hourly quota). A configured key is still used when
+// present, for a higher quota.
 func (s *Source) RequiresAPIKey() bool {
-	return true
+	return false
 }
 
 func (s *Source) randomKey() string {
@@ -43,16 +46,10 @@ func (s *Source) randomKey() string {
 func (s *Source) Search(query string, client *http.Client) ([]string, error) {
 	var allResults []string
 
-	if len(s.apiKeys) == 0 {
-		return nil, fmt.Errorf("no API keys provided for certspotter")
+	headers := map[string]string{}
+	if key := s.randomKey(); key != "" {
+		headers["Authorization"] = "Bearer " + key
 	}
-
-	randomApiKey := s.randomKey()
-	if randomApiKey == "" {
-		return nil, fmt.Errorf("no valid API key available")
-	}
-
-	headers := map[string]string{"Authorization": "Bearer " + randomApiKey}
 
 	// First request
 	reqURL := fmt.Sprintf("https://api.certspotter.com/v1/issuances?domain=%s&include_subdomains=true&expand=dns_names", query)
@@ -147,4 +144,3 @@ func (s *Source) Search(query string, client *http.Client) ([]string, error) {
 func init() {
 	rand.Seed(time.Now().UnixNano())
 }
-

@@ -24,7 +24,7 @@ func (s *Source) Search(query string, client *http.Client) ([]string, error) {
 	var allResults []string
 	seen := make(map[string]bool)
 
-	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://web.archive.org/cdx/search/cdx?url=*.%s/*&output=txt&fl=original&collapse=urlkey", query), nil)
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://web.archive.org/cdx/search/cdx?url=*.%s/*&output=txt&fl=original&collapse=urlkey", query), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -34,6 +34,9 @@ func (s *Source) Search(query string, client *http.Client) ([]string, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("web.archive.org returned HTTP %d", resp.StatusCode)
+	}
 
 	// Read entire body
 	body, err := io.ReadAll(resp.Body)
@@ -68,4 +71,3 @@ func (s *Source) Search(query string, client *http.Client) ([]string, error) {
 
 	return allResults, nil
 }
-

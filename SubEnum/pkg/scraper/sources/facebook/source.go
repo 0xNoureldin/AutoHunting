@@ -1,4 +1,4 @@
-package main
+package facebook
 
 import (
 	"encoding/json"
@@ -9,8 +9,6 @@ import (
 	"net/url"
 	"strings"
 	"time"
-
-	"github.com/cyinnove/logify"
 )
 
 type Source struct {
@@ -189,14 +187,4 @@ func updateParamInURL(urlStr, param, value string) string {
 
 func init() {
 	rand.Seed(time.Now().UnixNano())
-}
-
-func main() {
-	source := New([]string{"938193287645247:054ebfbfcc8d60a867fd1edacaf4817b"})
-	results, err := source.Search("example.com", &http.Client{})
-	if err != nil {
-		logify.Errorf("Error searching for domains: %v", err)
-		return
-	}
-	logify.Infof("Found %d domains: %v", len(results), results)
 }

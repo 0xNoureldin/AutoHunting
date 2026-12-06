@@ -36,6 +36,7 @@ type runConfig struct {
 	QuietStages          bool   `json:"quietStages"`
 	SubsWordlistOverride string `json:"subsWordlistOverride"`
 	UrlsWordlistOverride string `json:"urlsWordlistOverride"`
+	Full                 bool   `json:"full"`
 }
 
 // completedPhases tracks which of the pipeline's independently-resumable
@@ -46,6 +47,7 @@ type completedPhases struct {
 	Vhost      bool `json:"vhost"`
 	Forbidden  bool `json:"forbidden"`
 	PortScan   bool `json:"portScan"`
+	Probe      bool `json:"probe"`
 	URLEnum    bool `json:"urlEnum"`
 	Secrets    bool `json:"secrets"`
 }
