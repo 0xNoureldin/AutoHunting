@@ -1,0 +1,185 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Running the sub-tools.
+//
+// SubEnum, URLEnum, jsAnalyzer, vhoster (and the optional DomEnum and
+// ghscan) are separate programs. Each one is compiled once per run into
+// <repo>/bin and the binary is executed -- not `go run` for every stage,
+// which re-links the program each time and puts the Go toolchain between
+// oneClick and the tool (signals, exit codes). Without a Go toolchain,
+// binaries already present in <repo>/bin or $AUTOHUNTING_BIN are used, so
+// a machine can run the pipeline from prebuilt binaries alone.
+//
+// Every run has a watchdog: a tool that hangs is stopped after the
+// per-stage time limit and the pipeline carries on with what the tool had
+// written so far (all of them write their results as they go).
+
+// toolDirs maps a tool name to its source directory inside the repo.
+var toolDirs = map[string]string{
+	"subenum":    filepath.Join("SubEnum", "cmd", "subenum"),
+	"urlenum":    filepath.Join("URLEnum", "cmd", "URLEnum"),
+	"jsanalyzer": filepath.Join("jsAnalyzer", "cmd"),
+	"vhoster":    filepath.Join("vhosts", "cmd", "vhoster"),
+	"domenum":    filepath.Join("DomEnum", "cmd", "DomEnum"),
+	"ghscan":     filepath.Join("GithubScanner", "ghscan"),
+}
+
+// exitTimeout is the exit code reported for a tool stopped by the watchdog
+// (the same code timeout(1) uses).
+const exitTimeout = 124
+
+type toolRunner struct {
+	repoRoot string
+	binDir   string
+	env      []string
+	log      io.Writer
+	live     bool
+	maxTime  time.Duration
+	ctx      context.Context
+
+	mu    sync.Mutex
+	built map[string]string
+}
+
+func newToolRunner(ctx context.Context, repoRoot string, log io.Writer, live bool, maxTime time.Duration) *toolRunner {
+	return &toolRunner{
+		repoRoot: repoRoot,
+		binDir:   filepath.Join(repoRoot, "bin"),
+		log:      log,
+		live:     live,
+		maxTime:  maxTime,
+		ctx:      ctx,
+		built:    map[string]string{},
+	}
+}
+
+func exeName(name string) string {
+	if runtime.GOOS == "windows" {
+		return name + ".exe"
+	}
+	return name
+}
+
+// binary returns the path of the tool's executable, building it on first
+// use.
+func (t *toolRunner) binary(name string) (string, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if p, ok := t.built[name]; ok {
+		return p, nil
+	}
+	dir, ok := toolDirs[name]
+	if !ok {
+		return "", fmt.Errorf("unknown tool %q", name)
+	}
+	if pre := strings.TrimSpace(os.Getenv("AUTOHUNTING_BIN")); pre != "" {
+		p := filepath.Join(pre, exeName(name))
+		if isExecutable(p) {
+			t.built[name] = p
+			return p, nil
+		}
+	}
+	out := filepath.Join(t.binDir, exeName(name))
+	if _, err := exec.LookPath("go"); err != nil {
+		if isExecutable(out) {
+			fmt.Fprintf(t.log, "\n--- Go toolchain not found: using the prebuilt %s ---\n", out)
+			t.built[name] = out
+			return out, nil
+		}
+		return "", fmt.Errorf("the Go toolchain is not in PATH and there is no prebuilt %s (build the tools once with Go, or point AUTOHUNTING_BIN at prebuilt binaries)", out)
+	}
+	if err := os.MkdirAll(t.binDir, 0o755); err != nil {
+		return "", err
+	}
+	src := filepath.Join(t.repoRoot, dir)
+	fmt.Fprintf(t.log, "\n--- go build -o %s . (in %s) ---\n", out, src)
+	cmd := exec.CommandContext(t.ctx, "go", "build", "-o", out, ".")
+	cmd.Dir = src
+	cmd.Stdout, cmd.Stderr = t.log, t.log
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("building %s failed (see the log): %w", name, err)
+	}
+	t.built[name] = out
+	return out, nil
+}
+
+func isExecutable(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
+}
+
+// run executes a tool with args (its working directory is its own source
+// directory, where it looks for its config file), sending combined
+// stdout/stderr to the log (and to the terminal when live). It returns the
+// exit code: 0 on success, exitTimeout when the watchdog stopped it, 1 when
+// it could not be built or started.
+func (t *toolRunner) run(name string, args []string, extraEnv ...string) int {
+	bin, err := t.binary(name)
+	if err != nil {
+		fmt.Fprintf(t.log, "%v\n", err)
+		fail("%v", err)
+		return 1
+	}
+	return t.execute(name, bin, filepath.Join(t.repoRoot, toolDirs[name]), args, extraEnv...)
+}
+
+// execute runs any program under the same rules as the repo's own tools:
+// output to the log, its own process group, the per-stage watchdog.
+func (t *toolRunner) execute(name, bin, dir string, args []string, extraEnv ...string) int {
+	fmt.Fprintf(t.log, "\n--- %s %s ---\n", name, strings.Join(args, " "))
+
+	ctx := t.ctx
+	var cancel context.CancelFunc = func() {}
+	if t.maxTime > 0 {
+		ctx, cancel = context.WithTimeout(ctx, t.maxTime)
+	}
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = dir
+	cmd.Env = append(append(os.Environ(), t.env...), extraEnv...)
+	out := t.log
+	if t.live {
+		out = io.MultiWriter(t.log, os.Stdout)
+	}
+	cmd.Stdout, cmd.Stderr = out, out
+	setProcGroup(cmd)
+	cmd.WaitDelay = 10 * time.Second
+
+	start := time.Now()
+	err := cmd.Run()
+	if err != nil && ctx.Err() != nil {
+		killProcGroup(cmd)
+	}
+	if f, ok := t.log.(interface{ Flush() }); ok {
+		f.Flush()
+	}
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		fmt.Fprintf(t.log, "%s stopped by the watchdog after %s (limit %s)\n", name, time.Since(start).Round(time.Second), t.maxTime)
+		warn("%s was stopped after the %s per-stage time limit (-max-stage-time); continuing with what it had found", name, t.maxTime)
+		return exitTimeout
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	fmt.Fprintf(t.log, "failed to run %s: %v\n", name, err)
+	return 1
+}

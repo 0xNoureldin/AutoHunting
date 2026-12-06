@@ -212,7 +212,7 @@ func TestMergeSanitizedHostsInScopeDropsOutOfScopeAndNormalizes(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := readLines(subs)
-	want := []string{"api.example.com", "dev.example.com", "example.com", "mail.example.com:8443"}
+	want := []string{"api.example.com", "dev.example.com", "example.com", "mail.example.com"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}

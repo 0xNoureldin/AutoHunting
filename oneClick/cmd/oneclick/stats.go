@@ -141,7 +141,7 @@ func readStatsFile(path string) (*statsFile, error) {
 }
 
 // stageOrder is the order stages are listed in the report: pipeline order.
-var stageOrder = []string{"subdomains", "vhost", "dns", "takeover", "403", "ports", "http", "urls", "js", "intel"}
+var stageOrder = []string{"subdomains", "ranges", "dns", "ports", "http", "403", "takeover", "vhost", "api", "urls", "js", "checks", "intel", "extras"}
 
 // collectStats merges every stats file in dir (in pipeline order).
 func collectStats(dir string) []*sourceStat {
@@ -250,8 +250,17 @@ func statsCounts(entries []*sourceStat) (ok, empty, failed, skipped int) {
 	return
 }
 
-func writeStatsReport(dir, txtPath, jsonPath string) []*sourceStat {
+// writeStatsReport merges every stats file into the final report. Error
+// texts come from the sub-tools and may quote a request URL: redact (may be
+// nil) is applied to each one, so an API key never reaches the report.
+func writeStatsReport(dir, txtPath, jsonPath string, redact func(string) string) []*sourceStat {
 	entries := collectStats(dir)
+	if redact != nil {
+		for _, e := range entries {
+			e.Error = redact(e.Error)
+			e.Reason = redact(e.Reason)
+		}
+	}
 	_ = os.WriteFile(txtPath, []byte(renderStats(entries)), 0o644)
 	if data, err := json.MarshalIndent(entries, "", "  "); err == nil {
 		_ = os.WriteFile(jsonPath, data, 0o644)

@@ -2,173 +2,299 @@ package main
 
 import (
 	"encoding/json"
-	"io"
+	"fmt"
+	"net"
+	"net/url"
 	"os"
-	"path/filepath"
-	"strconv"
+	"sort"
 	"strings"
 )
 
-// vhostRequestTimeoutSeconds caps the per-HTTP-request timeout passed to
-// the vhoster tool, decoupled from the general pipeline -timeout (which
-// -active/-fuzz-subs/-fuzz-urls/-vhost itself can bump to 300s as a
-// per-target *budget*). vhoster's -timeout is a per-request timeout, not a
-// budget, so inheriting 300s there would let one hanging request block a
-// worker for five minutes instead of a few seconds.
+// Virtual host and origin discovery.
+//
+// Two questions, one technique (ask a server for a name it was not found
+// under, and compare with what it says for a name that cannot exist):
+//
+//   - Which names does one of the target's own servers answer for that have
+//     no DNS record at all? (internal apps on a shared front end, staging
+//     sites, names that were removed from DNS but not from the web server)
+//   - Which of the target's servers is the origin of a site that DNS only
+//     shows behind a CDN/WAF? Reaching the origin directly bypasses the WAF.
+//
+// It runs after DNS resolution and the port sweep, because that is what
+// tells it where to ask: the target's own addresses (a CDN's shared edge
+// never knows the target's internal names), once per address rather than
+// once per hostname, and only for the zones that address serves.
+
+// vhostRequestTimeoutSeconds caps vhoster's per-request timeout: it is a
+// per-request timeout, not a budget.
 const vhostRequestTimeoutSeconds = 15
 
-// vhostConcurrencyCap keeps vhost fuzzing from hammering the single server
-// it's repeatedly hitting. Unlike DNS brute-force (spread across several
-// public resolvers) or path fuzzing (many paths, but still one connection
-// target), every vhost request goes to the exact same host, so high
-// concurrency risks overwhelming or getting rate-limited/blocked by the
-// very target being scanned.
+// vhostConcurrencyCap keeps vhost fuzzing from hammering the one server all
+// its requests go to.
 const vhostConcurrencyCap = 10
 
-// runVhostFuzz discovers virtual hosts that don't have their own DNS
-// record: it builds "word.domain" candidates from wordlist for every
-// domain in domains, runs the vhosts/cmd/vhoster tool (Host-header fuzzing
-// against each domain's own resolved connection target, baseline-diffed
-// and live-control-confirmed so only genuinely distinct responses are
-// reported), writes whatever it finds to vhostSubsPath (sanitized,
-// deduped, sorted -- a standalone deliverable in its own right, not just
-// an intermediate file), and also merges those same hosts into subsPath
-// alongside the existing subdomain list, so later stages see them too.
-//
-// Separately, every candidate confirmed (against a live control, not
-// just "status happens to be 403") to be a genuinely distinct 403 is
-// sanitized and written to vhostForbiddenPath -- vhost's own contribution
-// to the pipeline's combined 403.txt, which the caller assembles
-// alongside a direct probe of every other confirmed subdomain (see
-// forbidden.go and main.go). This file only covers candidates that have
-// NO DNS record of their own (that's the whole point of vhost fuzzing);
-// a real, DNS-resolvable subdomain's own 403 is caught by that separate
-// direct probe instead, which needs no baseline at all.
-//
-// Returns the vhoster subprocess exit code (0 on success and when there's
-// nothing to do, e.g. no wordlist available), the number of distinct
-// vhosts discovered, and the number of 403 responses recorded.
-func runVhostFuzz(repoRoot string, domains []string, wordlist, subsPath, vhostSubsPath, vhostForbiddenPath string, concurrency, timeout int, logFile io.Writer, live bool) (int, int, int) {
-	if wordlist == "" {
-		warn("No subdomain wordlist available, skipping vhost discovery")
-		return 0, 0, 0
-	}
+// vhostDetail is one entry of vhoster's <base>_details.json.
+type vhostDetail struct {
+	Target    string `json:"target"`
+	Base      string `json:"base"`
+	Host      string `json:"host"`
+	Status    int    `json:"status"`
+	Length    int    `json:"length"`
+	Title     string `json:"title"`
+	Forbidden bool   `json:"forbidden"`
+}
 
-	words, err := readLines(wordlist)
-	if err != nil {
-		warn("Could not read wordlist for vhost discovery: %v", err)
-		return 0, 0, 0
-	}
-
-	outDir := filepath.Dir(subsPath)
-	hostsPath := filepath.Join(outDir, "vhost_candidates.txt")
-	ipsPath := filepath.Join(outDir, "vhost_targets.txt")
-	outBase := filepath.Join(outDir, "vhost_results")
-	outJSON := outBase + ".json"
-	forbiddenJSON := outBase + "_403.json"
-
-	// Names already in subdomains.txt have a DNS record and are probed
-	// directly by every later stage anyway; re-testing them here only
-	// spends requests against the one server being Host-header fuzzed (and
-	// they'd come back as "discovered vhosts" that aren't DNS-less at all).
-	known := map[string]struct{}{}
-	if existing, err := readLines(subsPath); err == nil {
-		for _, h := range existing {
-			known[strings.ToLower(strings.TrimSpace(h))] = struct{}{}
-		}
-	}
-
-	var candidates []string
-	seen := map[string]struct{}{}
-	skipped := 0
-	for _, d := range domains {
-		d = strings.ToLower(strings.TrimSpace(d))
-		if d == "" {
+// vhostTargets picks the addresses to ask and renders vhoster's target
+// lines ("ip zone,zone"). An address qualifies when it is not a CDN's and
+// has a web port open; addresses hosting the most known names come first.
+// With more than a handful of roots each address is only asked about the
+// zones it is known to serve, so the work doesn't grow with roots x roots.
+func vhostTargets(dnsRes map[string]*hostDNS, ports *portState, extraIPs, roots []string, maxTargets int) (lines, ips []string) {
+	hostsOn := map[string][]string{}
+	for _, d := range dnsRes {
+		if d.Override {
 			continue
 		}
+		for _, ip := range d.IPs {
+			hostsOn[ip] = append(hostsOn[ip], d.Host)
+		}
+	}
+	for _, ip := range extraIPs {
+		if _, ok := hostsOn[ip]; !ok {
+			hostsOn[ip] = nil
+		}
+	}
+	type cand struct {
+		ip    string
+		hosts int
+		port  int
+	}
+	var cands []cand
+	for ip, hosts := range hostsOn {
+		if cdnOfIP(ip) != "" || net.ParseIP(ip) == nil {
+			continue
+		}
+		httpPorts, _ := ports.httpPortsFor([]string{ip})
+		if len(httpPorts) == 0 {
+			continue
+		}
+		c := cand{ip: ip, hosts: len(hosts)}
+		if !containsInt(httpPorts, 443) && !containsInt(httpPorts, 80) {
+			c.port = httpPorts[0]
+		}
+		cands = append(cands, c)
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].hosts != cands[j].hosts {
+			return cands[i].hosts > cands[j].hosts
+		}
+		return cands[i].ip < cands[j].ip
+	})
+	if maxTargets > 0 && len(cands) > maxTargets {
+		cands = cands[:maxTargets]
+	}
+	for _, c := range cands {
+		zones := roots
+		if len(roots) > 5 && len(hostsOn[c.ip]) > 0 {
+			set := map[string]struct{}{}
+			for _, h := range hostsOn[c.ip] {
+				if r := rootOf(h, roots); r != "" {
+					set[r] = struct{}{}
+				}
+			}
+			zones = keys(set)
+		}
+		target := c.ip
+		if c.port != 0 {
+			target = net.JoinHostPort(c.ip, fmt.Sprint(c.port))
+		}
+		lines = append(lines, target+" "+strings.Join(zones, ","))
+		ips = append(ips, c.ip)
+	}
+	return lines, ips
+}
+
+func containsInt(list []int, v int) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// rootOf returns the scope root a host belongs to (the longest match).
+func rootOf(host string, roots []string) string {
+	best := ""
+	for _, r := range roots {
+		if (host == r || strings.HasSuffix(host, "."+r)) && len(r) > len(best) {
+			best = r
+		}
+	}
+	return best
+}
+
+// vhostCandidates builds the names to ask about:
+//   - word.root for every wordlist word (names nobody has seen);
+//   - known names that don't resolve (stale passive results: exactly the
+//     names that were removed from DNS but may still be configured);
+//   - known names that resolve only to a CDN (looking for their origin).
+//
+// Names that already resolve to the target's own addresses are left out:
+// every other stage reaches them through DNS.
+func vhostCandidates(words, roots []string, dnsRes map[string]*hostDNS) []string {
+	set := map[string]struct{}{}
+	ownResolved := func(h string) bool {
+		d, ok := dnsRes[h]
+		return ok && len(d.IPs) > 0 && d.CDN == "" && !d.Override
+	}
+	for _, r := range roots {
 		for _, w := range words {
 			w = strings.ToLower(strings.TrimSpace(w))
 			if w == "" || strings.HasPrefix(w, "#") {
 				continue
 			}
-			c := w + "." + d
-			if _, dup := seen[c]; dup {
+			c := w + "." + r
+			if !hostnameRe.MatchString(c) || ownResolved(c) {
 				continue
 			}
-			seen[c] = struct{}{}
-			if _, ok := known[c]; ok {
-				skipped++
-				continue
+			set[c] = struct{}{}
+		}
+	}
+	for h, d := range dnsRes {
+		if d.Override {
+			continue
+		}
+		if len(d.IPs) == 0 || d.CDN != "" {
+			set[h] = struct{}{}
+		}
+	}
+	return keys(set)
+}
+
+// vhostFindings is the outcome of vhost discovery, classified.
+type vhostFindings struct {
+	// Vhosts are names with no DNS record that a server answers for.
+	Vhosts []vhostDetail
+	// Origins are CDN-fronted names answered by one of the target's own
+	// addresses. Confirmed is set when the page matches the one the CDN
+	// serves.
+	Origins   []vhostDetail
+	Confirmed map[string]bool // host + " " + target
+	Forbidden []vhostDetail
+}
+
+// classifyVhostDetails turns vhoster's raw hits into findings using what
+// DNS and the HTTP probe already know about each name.
+func classifyVhostDetails(details []vhostDetail, dnsRes map[string]*hostDNS, probes []probeResult) vhostFindings {
+	f := vhostFindings{Confirmed: map[string]bool{}}
+	titleOf := map[string]string{}
+	lenOf := map[string]int{}
+	for _, p := range probes {
+		if p.Status >= 200 && p.Status < 400 {
+			h := p.hostname()
+			if _, ok := titleOf[h]; !ok || p.Port == 443 {
+				titleOf[h], lenOf[h] = p.Title, p.ContentLength
 			}
-			candidates = append(candidates, c)
 		}
 	}
-	if skipped > 0 {
-		logf("vhost: skipping %d candidate(s) already known from DNS", skipped)
-	}
-	if len(candidates) == 0 {
-		warn("No vhost candidates to try, skipping vhost discovery")
-		return 0, 0, 0
-	}
-	if err := writeLines(hostsPath, candidates); err != nil {
-		warn("Could not write vhost candidate file: %v", err)
-		return 0, 0, 0
-	}
-	if err := writeLines(ipsPath, domains); err != nil {
-		warn("Could not write vhost target file: %v", err)
-		return 0, 0, 0
-	}
-
-	vhostConcurrency := concurrency
-	if vhostConcurrency > vhostConcurrencyCap {
-		vhostConcurrency = vhostConcurrencyCap
-	}
-	vhostTimeout := timeout
-	if vhostTimeout > vhostRequestTimeoutSeconds {
-		vhostTimeout = vhostRequestTimeoutSeconds
-	}
-
-	vhosterArgs := []string{
-		"-hosts", hostsPath,
-		"-ips", ipsPath,
-		"-output", outBase,
-		"-timeout", strconv.Itoa(vhostTimeout),
-		"-concurrency", strconv.Itoa(vhostConcurrency),
-		"-silent",
-	}
-	rc := runGoTool(filepath.Join(repoRoot, "vhosts", "cmd", "vhoster"), vhosterArgs, logFile, live)
-
-	forbiddenCount := 0
-	if forbidden, err := readVhosterResults(forbiddenJSON); err != nil {
-		warn("Could not read 403 results: %v", err)
-	} else {
-		forbiddenSanitized := sanitizeHostLines(forbidden)
-		if err := writeLines(vhostForbiddenPath, forbiddenSanitized); err != nil {
-			warn("Could not write 403 hosts to %s: %v", vhostForbiddenPath, err)
-		} else {
-			forbiddenCount = len(forbiddenSanitized)
+	seen := map[string]struct{}{}
+	for _, d := range details {
+		d.Host = strings.ToLower(strings.TrimSpace(d.Host))
+		ip := vhostTargetIP(d)
+		key := d.Host + " " + ip
+		if _, dup := seen[key]; dup || d.Host == "" {
+			continue
+		}
+		seen[key] = struct{}{}
+		known := dnsRes[d.Host]
+		switch {
+		case known != nil && containsStr(known.IPs, ip):
+			// Already reachable there through DNS: nothing new.
+			continue
+		case known != nil && len(known.IPs) > 0 && !known.Override:
+			if known.CDN == "" {
+				continue // resolves to another own address: not a hidden origin
+			}
+			f.Origins = append(f.Origins, d)
+			sameTitle := d.Title != "" && d.Title == titleOf[d.Host]
+			sameLen := lenOf[d.Host] > 0 && d.Length > 0 && absInt(lenOf[d.Host]-d.Length) <= max(64, lenOf[d.Host]/20)
+			if d.Status < 400 && (sameTitle || sameLen) {
+				f.Confirmed[key] = true
+			}
+		default:
+			if d.Forbidden {
+				f.Forbidden = append(f.Forbidden, d)
+			}
+			f.Vhosts = append(f.Vhosts, d)
 		}
 	}
+	return f
+}
 
-	found, err := readVhosterResults(outJSON)
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// vhostTargetIP returns the address a hit was found on.
+func vhostTargetIP(d vhostDetail) string {
+	if u, err := url.Parse(d.Base); err == nil && u.Hostname() != "" {
+		return u.Hostname()
+	}
+	t := strings.Fields(d.Target + " ")
+	if len(t) == 0 {
+		return ""
+	}
+	if i := strings.Index(t[0], "://"); i >= 0 {
+		t[0] = t[0][i+3:]
+	}
+	if h, _, err := net.SplitHostPort(t[0]); err == nil {
+		return h
+	}
+	return t[0]
+}
+
+// vhostURL is the URL a vhost answers on: its name, on the port of the
+// base it was found at.
+func vhostURL(d vhostDetail) string {
+	u, err := url.Parse(d.Base)
+	if err != nil || u.Scheme == "" {
+		return "https://" + d.Host
+	}
+	port := u.Port()
+	if port == "" || (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
+		return u.Scheme + "://" + d.Host
+	}
+	return u.Scheme + "://" + net.JoinHostPort(d.Host, port)
+}
+
+func (d vhostDetail) line() string {
+	s := fmt.Sprintf("%s  %s  [%d] [len:%d]", d.Host, d.Base, d.Status, d.Length)
+	if d.Title != "" {
+		s += " [" + d.Title + "]"
+	}
+	return s
+}
+
+// readVhostDetails reads vhoster's <base>_details.json. A missing file is
+// not an error: it means nothing was found (or the tool did not get far).
+func readVhostDetails(path string) ([]vhostDetail, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		warn("Could not read vhost discovery results: %v", err)
-		return rc, 0, forbiddenCount
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
-
-	sanitized := sanitizeHostLines(found)
-	if err := writeLines(vhostSubsPath, sanitized); err != nil {
-		warn("Could not write discovered vhosts to %s: %v", vhostSubsPath, err)
-		return rc, 0, forbiddenCount
+	var out []vhostDetail
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, err
 	}
-	if len(sanitized) == 0 {
-		return rc, 0, forbiddenCount
-	}
-	if err := mergeSanitizedHosts(vhostSubsPath, subsPath); err != nil {
-		warn("Could not merge discovered vhosts into subdomains: %v", err)
-		return rc, 0, forbiddenCount
-	}
-	return rc, len(sanitized), forbiddenCount
+	return out, nil
 }
 
 // readVhosterResults reads vhoster's {"target": ["vhost1", "vhost2", ...]}
@@ -183,12 +309,10 @@ func readVhosterResults(path string) ([]string, error) {
 		}
 		return nil, err
 	}
-
 	var byTarget map[string][]string
 	if err := json.Unmarshal(data, &byTarget); err != nil {
 		return nil, err
 	}
-
 	seen := make(map[string]struct{})
 	var out []string
 	for _, hosts := range byTarget {

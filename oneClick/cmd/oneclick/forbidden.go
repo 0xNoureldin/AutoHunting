@@ -1,202 +1,101 @@
 package main
 
-import (
-	"crypto/tls"
-	"io"
-	"net/http"
-	"strings"
-	"sync"
-	"time"
-)
+import "sort"
 
-// forbiddenProbeTimeoutCapSeconds caps the per-request timeout for the
-// direct-subdomain 403 probe, decoupled from the general pipeline
-// -timeout (which -active/-fuzz-subs/-fuzz-urls/-vhost can bump to 300s
-// as a per-target *budget*). This is a per-request timeout against a
-// simple GET, not a budget, so inheriting 300s would let one
-// unreachable subdomain block a worker for five minutes.
-const forbiddenProbeTimeoutCapSeconds = 10
+// 403 detection.
+//
+// A 403 usually means "this exists and you're not allowed in" -- worth a
+// closer look (path normalisation, method and header tricks, other ports).
+// The list comes straight from the HTTP probe's results, so no host is
+// requested a second time just to learn its status.
+//
+// Not every 403 is about the host, though: a WAF/CDN that blocks every
+// request it doesn't like, or a wildcard DNS record that made unrelated
+// names resolve to one default vhost, produces hundreds of identical 403
+// pages. Those are separated out (403_generic.txt) rather than discarded:
+// they are noise for manual review, but still a fact about the target.
 
-// forbiddenProbeConcurrencyCap is deliberately generous: unlike vhost
-// fuzzing (many requests hammering the *same* target) or port scanning
-// (many ports on the same host), every request here goes to a different,
-// independent subdomain, so there's no single target to overwhelm.
-const forbiddenProbeConcurrencyCap = 50
-
-// probeSubdomainsForForbidden directly requests every subdomain (trying
-// HTTPS then HTTP on its own standard ports) and returns the ones whose
-// 403 Forbidden response is genuinely meaningful. Unlike vhost's
-// Host-header fuzzing -- which tests wordlist GUESSES against an unknown
-// routing target -- every entry passed in here is already a confirmed,
-// real subdomain, so in the common case a 403 is meaningful on its own.
-// But "confirmed real subdomain" doesn't rule out every host being
-// blocked identically for a reason that has nothing to do with any one of
-// them individually -- a WAF/CDN 403-ing every request that doesn't look
-// like a browser, a global rate limit, or (upstream, in subdomain
-// enumeration) a wildcard DNS record that made non-existent names resolve
-// in the first place. When that happens, hundreds or thousands of
-// "confirmed real" subdomains all come back with the exact same 403 page,
-// which carries no more signal than the vhost-fuzzing case the baseline
-// there was built for. So the same principle applies here: only report a
-// host whose 403 is genuinely distinct from whatever the overwhelming
-// majority of other 403s on this run look like -- see
-// filterGenericForbidden.
-func probeSubdomainsForForbidden(subdomains []string, concurrency, timeoutSeconds int) []string {
-	if concurrency <= 0 || concurrency > forbiddenProbeConcurrencyCap {
-		concurrency = forbiddenProbeConcurrencyCap
-	}
-	timeout := time.Duration(timeoutSeconds) * time.Second
-	if timeoutSeconds <= 0 || timeoutSeconds > forbiddenProbeTimeoutCapSeconds {
-		timeout = forbiddenProbeTimeoutCapSeconds * time.Second
-	}
-
-	client := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-		CheckRedirect: sameHostRedirectPolicy,
-	}
-
-	seen := make(map[string]struct{}, len(subdomains))
-	sem := make(chan struct{}, concurrency)
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var hits []forbiddenHit
-
-	for _, sub := range subdomains {
-		sub = strings.TrimSpace(sub)
-		if sub == "" {
-			continue
-		}
-		if _, ok := seen[sub]; ok {
-			continue
-		}
-		seen[sub] = struct{}{}
-
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(host string) {
-			defer func() { <-sem; wg.Done() }()
-			if length, ok := hostForbiddenLength(client, host); ok {
-				mu.Lock()
-				hits = append(hits, forbiddenHit{host: host, length: length})
-				mu.Unlock()
-			}
-		}(sub)
-	}
-	wg.Wait()
-	return filterGenericForbidden(hits)
-}
-
-// forbiddenHit is one host whose probe came back 403 Forbidden, along with
-// the response body length used to tell a genuinely distinct 403 apart
-// from a generic one every blocked host gets -- see filterGenericForbidden.
+// forbiddenHit is one service whose probe came back 403 Forbidden, with
+// the response body length used to tell a distinct 403 from the generic
+// one every blocked host gets.
 type forbiddenHit struct {
 	host   string
 	length int64
 }
 
-// forbiddenNoiseMinSamples is the fewest 403 hits filterGenericForbidden
-// requires before it will treat any shared response shape as generic
-// noise. Below this there's too little data to tell "several genuinely
-// gated hosts happen to run the same software" apart from "everything's
-// being blocked identically" -- so everything is reported, as before.
+// forbiddenNoiseMinSamples is the fewest 403 hits needed before any shared
+// response shape is treated as generic. Below this there's too little data
+// to tell "several gated hosts run the same software" from "everything is
+// being blocked identically", so everything is reported.
 const forbiddenNoiseMinSamples = 5
 
-// forbiddenNoiseMajorityFraction is how much of all collected 403 hits a
-// single response-length bucket has to account for before it's treated as
-// the generic/blocked-by-default response rather than real, host-specific
-// signal.
+// forbiddenNoiseMajorityFraction is how much of all 403 hits one
+// response-length bucket has to account for to be the generic response.
 const forbiddenNoiseMajorityFraction = 0.5
 
-// forbiddenLengthTolerance groups 403 responses whose body length is
-// within this many bytes of each other into the same bucket, absorbing
-// minor per-request variance (a timestamp, a request ID) in an otherwise
-// identical block page -- mirroring vhost's own lengthTolerance.
+// forbiddenLengthTolerance groups 403 responses whose body length is within
+// this many bytes of each other, absorbing per-request variance (a
+// timestamp, a request ID) in an otherwise identical block page.
 const forbiddenLengthTolerance = 64
 
-// filterGenericForbidden drops any hit whose response length falls in the
-// single bucket that accounts for at least forbiddenNoiseMajorityFraction
-// of all hits (once there are at least forbiddenNoiseMinSamples of them):
-// that's the signature of a block applied uniformly across hosts -- a
-// WAF/CDN's default-deny page, a bot-detection challenge, or upstream
-// wildcard DNS having made unrelated names resolve to the same origin --
-// rather than a real, host-specific 403 worth a human's attention.
-func filterGenericForbidden(hits []forbiddenHit) []string {
-	if len(hits) < forbiddenNoiseMinSamples {
+// splitGenericForbidden separates hits into the distinct ones and those in
+// the single length bucket that accounts for at least
+// forbiddenNoiseMajorityFraction of all hits (once there are at least
+// forbiddenNoiseMinSamples of them).
+func splitGenericForbidden(hits []forbiddenHit) (distinct, generic []string) {
+	all := func() []string {
 		out := make([]string, len(hits))
 		for i, h := range hits {
 			out[i] = h.host
 		}
 		return out
 	}
-
+	if len(hits) < forbiddenNoiseMinSamples {
+		return all(), nil
+	}
 	const bucketWidth = forbiddenLengthTolerance + 1
-	counts := map[int64]int{}
 	bucketOf := func(h forbiddenHit) int64 { return h.length / bucketWidth }
+	counts := map[int64]int{}
 	for _, h := range hits {
 		counts[bucketOf(h)]++
 	}
-
 	var majorityBucket int64
 	majorityCount := 0
 	for b, c := range counts {
-		if c > majorityCount {
+		if c > majorityCount || c == majorityCount && b < majorityBucket {
 			majorityBucket, majorityCount = b, c
 		}
 	}
 	if float64(majorityCount) < forbiddenNoiseMajorityFraction*float64(len(hits)) {
-		out := make([]string, len(hits))
-		for i, h := range hits {
-			out[i] = h.host
-		}
-		return out
+		return all(), nil
 	}
-
-	var out []string
 	for _, h := range hits {
-		if bucketOf(h) != majorityBucket {
-			out = append(out, h.host)
+		if bucketOf(h) == majorityBucket {
+			generic = append(generic, h.host)
+		} else {
+			distinct = append(distinct, h.host)
 		}
 	}
-	return out
+	return distinct, generic
 }
 
-// sameHostRedirectPolicy follows a redirect that stays on the same host
-// (e.g. the common http -> https upgrade) but stops at one that jumps to
-// a different host: that response belongs to the other host, not the
-// subdomain being probed, so reporting its status would misattribute it.
-func sameHostRedirectPolicy(req *http.Request, via []*http.Request) error {
-	if len(via) >= 5 {
-		return http.ErrUseLastResponse
-	}
-	if req.URL.Hostname() != via[0].URL.Hostname() {
-		return http.ErrUseLastResponse
-	}
-	return nil
+// filterGenericForbidden returns only the distinct hits.
+func filterGenericForbidden(hits []forbiddenHit) []string {
+	distinct, _ := splitGenericForbidden(hits)
+	return distinct
 }
 
-// hostForbiddenLength tries HTTPS then HTTP against host's own standard
-// ports and, if either responded 403 Forbidden, returns the number of
-// response body bytes actually read (not the Content-Length header, which
-// can be absent or -1 for a chunked response) and ok=true.
-func hostForbiddenLength(client *http.Client, host string) (length int64, ok bool) {
-	for _, scheme := range [...]string{"https", "http"} {
-		req, err := http.NewRequest(http.MethodGet, scheme+"://"+host+"/", nil)
-		if err != nil {
-			continue
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
-		}
-		status := resp.StatusCode
-		n, _ := io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		if status == http.StatusForbidden {
-			return n, true
+// forbiddenFromProbe picks the 403 responses out of the probe results and
+// returns their base URLs: the distinct ones and the generic ones.
+func forbiddenFromProbe(res []probeResult) (distinct, generic []string) {
+	var hits []forbiddenHit
+	for _, r := range res {
+		if r.Status == 403 {
+			hits = append(hits, forbiddenHit{host: r.URL, length: int64(r.ContentLength)})
 		}
 	}
-	return 0, false
+	distinct, generic = splitGenericForbidden(hits)
+	sort.Strings(distinct)
+	sort.Strings(generic)
+	return distinct, generic
 }

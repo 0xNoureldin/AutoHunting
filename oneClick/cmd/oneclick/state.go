@@ -11,11 +11,15 @@ import (
 // every run's output directory.
 const stateFileName = "oneclick.state.json"
 
+// stateVersion changes when the pipeline's phases change in a way that
+// makes an older run directory impossible to continue.
+const stateVersion = 2
+
 // runConfig snapshots every flag that shapes a run, so a later
 // -resume <dir> can reconstruct the exact same run without the user
 // retyping every flag identically -- easy to get wrong, and a mismatch
 // would leave the resumed run's config out of sync with the phases
-// already completed on disk.
+// already completed on disk. (It must stay comparable: no slices or maps.)
 type runConfig struct {
 	Domain               string `json:"domain"`
 	DomainFile           string `json:"domainFile"`
@@ -37,19 +41,55 @@ type runConfig struct {
 	SubsWordlistOverride string `json:"subsWordlistOverride"`
 	UrlsWordlistOverride string `json:"urlsWordlistOverride"`
 	Full                 bool   `json:"full"`
+
+	// Discovery depth.
+	Recursive       bool   `json:"recursive,omitempty"`
+	Rounds          int    `json:"rounds,omitempty"`
+	WebPorts        string `json:"webPorts,omitempty"`
+	VhostMaxTargets int    `json:"vhostMaxTargets,omitempty"`
+	ASN             string `json:"asn,omitempty"`
+	CIDR            string `json:"cidr,omitempty"`
+	MaxRangeIPs     int    `json:"maxRangeIPs,omitempty"`
+	Resolvers       string `json:"resolvers,omitempty"`
+	MaxStageTime    string `json:"maxStageTime,omitempty"`
+
+	// Target etiquette (applied to every request sent to the target).
+	Rate        float64 `json:"rate,omitempty"`
+	Headers     string  `json:"headers,omitempty"` // one "Name: value" per line
+	UserAgent   string  `json:"userAgent,omitempty"`
+	Proxy       string  `json:"proxy,omitempty"`
+	ExcludeFile string  `json:"excludeFile,omitempty"`
+
+	// Optional integrations.
+	Related       bool   `json:"related,omitempty"`
+	GithubOrg     string `json:"githubOrg,omitempty"`
+	Nuclei        bool   `json:"nuclei,omitempty"`
+	NucleiArgs    string `json:"nucleiArgs,omitempty"`
+	VerifySecrets bool   `json:"verifySecrets,omitempty"`
+	Screenshots   bool   `json:"screenshots,omitempty"`
+	DiffDir       string `json:"diffDir,omitempty"`
 }
 
-// completedPhases tracks which of the pipeline's independently-resumable
-// phases finished successfully on a previous run, so -resume can skip
-// them and pick up with whatever's left instead of redoing everything.
+// completedPhases tracks which of the pipeline's expensive phases finished
+// successfully on a previous run, so -resume can skip them and pick up with
+// whatever's left. A phase is only recorded here when it succeeded: one
+// that failed or was interrupted runs again on resume. (DNS resolution, the
+// port sweep and the HTTP probe keep their own per-host state instead --
+// dns.json, open_ports.json, http_probe.json -- and simply continue with
+// the hosts they have not covered yet.)
 type completedPhases struct {
-	Subdomains bool `json:"subdomains"`
-	Vhost      bool `json:"vhost"`
-	Forbidden  bool `json:"forbidden"`
-	PortScan   bool `json:"portScan"`
-	Probe      bool `json:"probe"`
-	URLEnum    bool `json:"urlEnum"`
-	Secrets    bool `json:"secrets"`
+	Subdomains  bool `json:"subdomains"`
+	Ranges      bool `json:"ranges,omitempty"`
+	Vhost       bool `json:"vhost"`
+	PortScan    bool `json:"portScan"`
+	APIDisc     bool `json:"apiDiscovery,omitempty"`
+	URLEnum     bool `json:"urlEnum"`
+	Secrets     bool `json:"secrets"`
+	Followups   int  `json:"followups,omitempty"` // follow-up discovery rounds finished
+	Related     bool `json:"related,omitempty"`
+	Github      bool `json:"github,omitempty"`
+	Nuclei      bool `json:"nuclei,omitempty"`
+	Screenshots bool `json:"screenshots,omitempty"`
 }
 
 // runState is the on-disk resume checkpoint for one output directory.
@@ -65,7 +105,7 @@ type runState struct {
 
 func newRunState(outputDir string, cfg runConfig) *runState {
 	return &runState{
-		Version: 1,
+		Version: stateVersion,
 		Config:  cfg,
 		path:    filepath.Join(outputDir, stateFileName),
 	}
@@ -81,6 +121,9 @@ func loadRunState(outputDir string) (*runState, error) {
 	var st runState
 	if err := json.Unmarshal(data, &st); err != nil {
 		return nil, fmt.Errorf("could not parse %s: %w", path, err)
+	}
+	if st.Version != stateVersion {
+		return nil, fmt.Errorf("%s was written by a different oneClick version (state v%d, this build uses v%d): start a new run instead of resuming", path, st.Version, stateVersion)
 	}
 	st.path = path
 	return &st, nil

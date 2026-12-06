@@ -32,6 +32,10 @@ type keywordCategory struct {
 	// stop lists real words that a prefix/suffix rule would otherwise
 	// misfire on.
 	stop map[string]struct{}
+	// versions also matches API version segments: v1, v2, v10 (the letter
+	// needs its number -- a bare "v", as in the cache-busting ?v=3 found on
+	// every static asset, says nothing about an API).
+	versions bool
 }
 
 func set(words ...string) map[string]struct{} {
@@ -72,17 +76,18 @@ var devCategory = keywordCategory{
 // apiCategory catches API hosts and endpoints: api/apis, also as a prefix
 // or suffix (apiv2, apidocs, devapi, restapi), GraphQL, Swagger/OpenAPI
 // docs, REST/RPC/SOAP/WSDL services, gateways, and version path segments
-// like /v1/ or /v2/ (the "v" token, digits trimmed).
+// like /v1/ or /v2/.
 var apiCategory = keywordCategory{
 	substrings: []string{"graphql", "swagger", "openapi"},
 	tokens: set(
 		"api", "apis", "rest", "restful", "gql", "graphiql", "rpc", "jsonrpc",
 		"xmlrpc", "grpc", "soap", "wsdl", "odata", "gateway", "apigw", "gw",
-		"websocket", "webservice", "webservices", "endpoint", "endpoints", "v",
+		"websocket", "webservice", "webservices", "endpoint", "endpoints",
 	),
 	prefixes: []string{"api"},
 	suffixes: []string{"api"},
 	stop:     set("apiary", "apical", "apiece"),
+	versions: true,
 }
 
 func (c *keywordCategory) matchToken(tok string) bool {
@@ -96,6 +101,9 @@ func (c *keywordCategory) matchToken(tok string) bool {
 		if strings.Contains(tok, s) {
 			return true
 		}
+	}
+	if c.versions && len(tok) >= 2 && len(tok) <= 4 && tok[0] == 'v' && strings.TrimFunc(tok[1:], unicode.IsDigit) == "" {
+		return true
 	}
 	core := strings.TrimFunc(tok, unicode.IsDigit)
 	if core == "" {

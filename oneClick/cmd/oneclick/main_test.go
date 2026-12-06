@@ -193,6 +193,8 @@ func TestFilterJSURLs(t *testing.T) {
 		"https://example.com/data.json.js",
 		"https://example.com/style.css",
 		"https://example.com/App.JS",
+		"https://example.com/chunk.mjs",
+		"https://example.com/notjs.jsx.html",
 		"",
 	}); err != nil {
 		t.Fatal(err)
@@ -206,7 +208,7 @@ func TestFilterJSURLs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"https://example.com/App.JS", "https://example.com/app.js", "https://example.com/app.js?v=123"}
+	want := []string{"https://example.com/App.JS", "https://example.com/app.js", "https://example.com/app.js.map", "https://example.com/app.js?v=123", "https://example.com/chunk.mjs"}
 	if len(got) != len(want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
