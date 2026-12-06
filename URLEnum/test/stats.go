@@ -47,10 +47,124 @@ type statsCollector struct {
 	// from there logged and written to the stats file). nil still blanks
 	// credential-named query parameters.
 	red *utils.Redactor
+
+	// live holds the sources and methods that are running right now, and
+	// planned the methods this run is going to reach. Both only matter
+	// when the run is stopped early: see interrupted.
+	live      map[string]*liveSource
+	liveOrder []string
+	planned   []plannedMethod
 }
 
+// liveCount is what a source or method has produced so far.
+type liveCount struct {
+	queries, failed, raw, added int
+	err                         error
+}
+
+type liveSource struct {
+	typ   string
+	start time.Time
+	snap  func() liveCount
+}
+
+type plannedMethod struct{ name, typ string }
+
 func newStatsCollector(red *utils.Redactor) *statsCollector {
-	return &statsCollector{entries: map[string]*SourceStat{}, red: red}
+	return &statsCollector{entries: map[string]*SourceStat{}, red: red, live: map[string]*liveSource{}}
+}
+
+// plan announces a method this run will reach later, so a run that is
+// stopped before it gets there still lists it (as not reached) instead of
+// silently leaving it out of the report.
+func (c *statsCollector) plan(name, typ string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.planned = append(c.planned, plannedMethod{name, typ})
+}
+
+// track registers a running source or method. snap returns its counts so
+// far; the returned function is called when it is done (right before its
+// totals are recorded).
+func (c *statsCollector) track(name, typ string, snap func() liveCount) (done func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.live[name]; !ok {
+		c.liveOrder = append(c.liveOrder, name)
+	}
+	c.live[name] = &liveSource{typ: typ, start: time.Now(), snap: snap}
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		delete(c.live, name)
+	}
+}
+
+const (
+	errStoppedEarly = "the run was stopped before this finished"
+	errNotReached   = "not reached: the run was stopped first"
+)
+
+// interrupted is finalize for a run that is being stopped: whatever is
+// still running is recorded with the counts it has so far, and what was
+// planned but never started is listed as not reached. Without this a
+// stopped run would report nothing for exactly the sources that were slow.
+func (c *statsCollector) interrupted() []*SourceStat {
+	c.mu.Lock()
+	type running struct {
+		name string
+		l    *liveSource
+	}
+	var live []running
+	for _, name := range c.liveOrder {
+		if l, ok := c.live[name]; ok {
+			live = append(live, running{name, l})
+		}
+	}
+	c.live = map[string]*liveSource{}
+	planned := c.planned
+	c.planned = nil
+	c.mu.Unlock()
+
+	stopped := map[string]struct{}{}
+	for _, r := range live {
+		n := r.l.snap() // takes the source's own lock: not under c.mu
+		c.record(r.name, r.l.typ, n.queries, n.failed, n.raw, n.added, time.Since(r.l.start), n.err)
+		stopped[r.name] = struct{}{}
+	}
+
+	c.mu.Lock()
+	for name := range stopped {
+		s := c.entries[name]
+		if s.Error == "" {
+			s.Error = errStoppedEarly
+		} else {
+			s.Error = truncate(errStoppedEarly+"; last error: "+s.Error, 260)
+		}
+	}
+	for _, m := range planned {
+		if _, ok := c.entries[m.name]; ok {
+			continue
+		}
+		s := c.get(m.name, m.typ)
+		s.Error = errNotReached
+		stopped[m.name] = struct{}{}
+	}
+	c.mu.Unlock()
+
+	out := c.finalize()
+	for _, s := range out {
+		if _, ok := stopped[s.Source]; !ok || s.Status == statusSkipped {
+			continue
+		}
+		// Never "ok" or "empty": the source did not get to finish.
+		if s.Raw > 0 {
+			s.Status = statusPartial
+		} else {
+			s.Status = statusError
+		}
+	}
+	return out
 }
 
 func (c *statsCollector) get(name, typ string) *SourceStat {
@@ -156,7 +270,13 @@ func writeStatsFile(path string, entries []*SourceStat) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	// Atomic: a reader (or a kill during the write) sees the previous
+	// report or the new one, never half of one.
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func truncate(s string, n int) string {

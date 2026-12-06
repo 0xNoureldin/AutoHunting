@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"os/signal"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/cyinnove/logify"
@@ -165,6 +169,41 @@ func Run(opts *Options) error {
 	stopCheckpoints := out.startPeriodic(checkpointInterval)
 	defer stopCheckpoints()
 
+	// Methods this run will reach after the passive phase.
+	if !opts.NoWellKnown {
+		stats.plan("robots.txt", "active")
+		stats.plan("sitemap.xml", "active")
+	}
+	if opts.ActiveEnabled {
+		stats.plan("crawl", "active")
+		stats.plan("headless", "active")
+	}
+	if opts.Wordlist != "" {
+		stats.plan("fuzz", "active")
+	}
+
+	// Ctrl+C or a caller's time limit (SIGTERM): write the URLs and the
+	// per-source counts gathered so far, then exit. Otherwise a stopped
+	// run reports nothing about the sources that made it slow.
+	sigc := make(chan os.Signal, 1)
+	signal.Notify(sigc, os.Interrupt, syscall.SIGTERM)
+	sigDone := make(chan struct{})
+	defer func() {
+		signal.Stop(sigc)
+		close(sigDone)
+	}()
+	go func() {
+		select {
+		case <-sigDone:
+			return
+		case sig := <-sigc:
+			logify.Errorf("Stopped (%s): writing the results and per-source counts gathered so far", sig)
+			stopCheckpoints()
+			writeInterrupted(out, stats, opts, scope)
+			os.Exit(exitInterrupted)
+		}
+	}()
+
 	p := opts.PassiveConcurrency
 	a := opts.ActiveConcurrency
 
@@ -222,7 +261,10 @@ func Run(opts *Options) error {
 			go func(src scraper.Source, workers int, pause time.Duration, label string) {
 				defer wg.Done()
 				start := time.Now()
-				raw, added, queries, failed, lastErr := runPassiveSource(src, label, workers, pause, opts.queries, timeout, addResult, resultCount, red)
+				tally := &passiveTally{}
+				untrack := stats.track(src.Name(), "passive", tally.snapshot)
+				raw, added, queries, failed, lastErr := runPassiveSource(src, label, workers, pause, opts.queries, timeout, addResult, resultCount, red, tally.query)
+				untrack()
 				stats.record(src.Name(), "passive", queries, failed, raw, added, time.Since(start), lastErr)
 				logify.Infof("[source] %s: %d URL(s) returned, %d new unique, %d/%d quer(ies) failed (%s)",
 					src.Name(), raw, added, failed, queries, time.Since(start).Round(time.Millisecond))
@@ -382,6 +424,53 @@ func Run(opts *Options) error {
 	}
 
 	return nil
+}
+
+// exitInterrupted is the exit code of a run stopped by a signal.
+const exitInterrupted = 130
+
+// writeInterrupted writes what a stopped run has: the URLs, the Wayback
+// metadata and the per-source counts (running sources with their counts so
+// far, later methods as not reached).
+func writeInterrupted(out *outputWriter, stats *statsCollector, opts *Options, scope func(string) bool) {
+	if err := out.flush(true); err != nil {
+		logify.Errorf("Error writing output to file %s: %v", opts.Output, err)
+	}
+	if opts.MetaFile != "" {
+		writeMeta(opts.MetaFile, scope)
+	}
+	entries := stats.interrupted()
+	logSummary(entries)
+	if opts.StatsFile != "" {
+		if err := writeStatsFile(opts.StatsFile, entries); err != nil {
+			logify.Errorf("Could not write stats file %s: %v", opts.StatsFile, err)
+		}
+	}
+}
+
+// passiveTally counts a passive source's queries as they finish, so a run
+// that is stopped can still say what the source had returned.
+type passiveTally struct {
+	mu sync.Mutex
+	n  liveCount
+}
+
+func (t *passiveTally) query(raw, added int, err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.n.queries++
+	t.n.raw += raw
+	t.n.added += added
+	if err != nil {
+		t.n.failed++
+		t.n.err = err
+	}
+}
+
+func (t *passiveTally) snapshot() liveCount {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.n
 }
 
 // newRedactor builds the redactor for every configured API key value
@@ -611,6 +700,16 @@ func runWellKnown(seeds []string, workers int, perSeed time.Duration, add func(s
 		mu                                        sync.Mutex
 		robotsRaw, robotsNew, smRaw, smNew, hosts int
 	)
+	doneRobots := stats.track("robots.txt", "active", func() liveCount {
+		mu.Lock()
+		defer mu.Unlock()
+		return liveCount{queries: len(seeds), raw: robotsRaw, added: robotsNew}
+	})
+	doneSitemap := stats.track("sitemap.xml", "active", func() liveCount {
+		mu.Lock()
+		defer mu.Unlock()
+		return liveCount{queries: len(seeds), raw: smRaw, added: smNew}
+	})
 	for i := 0; i < max(1, workers); i++ {
 		wg.Add(1)
 		go func() {
@@ -643,6 +742,8 @@ func runWellKnown(seeds []string, workers int, perSeed time.Duration, add func(s
 		}()
 	}
 	wg.Wait()
+	doneRobots()
+	doneSitemap()
 	dur := time.Since(start)
 	stats.record("robots.txt", "active", len(seeds), 0, robotsRaw, robotsNew, dur, nil)
 	stats.record("sitemap.xml", "active", len(seeds), 0, smRaw, smNew, dur, nil)
@@ -663,10 +764,17 @@ type seedTally struct {
 	mu                 sync.Mutex
 	raw, added, failed int
 	lastErr            error
+	untrack            func()
 }
 
 func newSeedTally(label string, seeds int, add func(string) bool, stats *statsCollector, red *utils.Redactor) *seedTally {
-	return &seedTally{label: label, seeds: seeds, start: time.Now(), add: add, stats: stats, red: red}
+	t := &seedTally{label: label, seeds: seeds, start: time.Now(), add: add, stats: stats, red: red}
+	t.untrack = stats.track(label, "active", func() liveCount {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		return liveCount{queries: t.seeds, failed: t.failed, raw: t.raw, added: t.added, err: t.lastErr}
+	})
+	return t
 }
 
 // result records one seed's outcome. Partial results (e.g. a crawl cut
@@ -700,6 +808,7 @@ func (t *seedTally) failAll(err error) {
 }
 
 func (t *seedTally) finish() {
+	t.untrack()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	dur := time.Since(t.start)
@@ -777,21 +886,27 @@ func runHeadless(seeds []string, opts headless.Options, seedScope func(seed stri
 // fallback keeps the old behaviour's one advantage: a root with so much
 // archived data that its single query times out still gets covered piece
 // by piece.
-func runPassiveSource(src scraper.Source, label string, workers int, pause time.Duration, queries []string, timeout time.Duration, add func(string) bool, total func() int, red *utils.Redactor) (raw, added, queried, failedCount int, lastErr error) {
+//
+// onQuery (may be nil) is told about every query as it finishes.
+func runPassiveSource(src scraper.Source, label string, workers int, pause time.Duration, queries []string, timeout time.Duration, add func(string) bool, total func() int, red *utils.Redactor, onQuery func(raw, added int, err error)) (raw, added, queried, failedCount int, lastErr error) {
 	roots, children := collapseQueries(queries)
 	logify.Infof("[%s] Querying %d root domain(s) covering %d input host(s)", label, len(roots), len(queries))
 
-	r := runPassiveQueries(src, label, workers, pause, roots, timeout, add, total, red)
+	r := runPassiveQueries(src, label, workers, pause, roots, timeout, add, total, red, onQuery)
 	raw, added, queried, lastErr = r.raw, r.added, len(roots), r.lastErr
 	failedCount = len(r.failed)
 
 	var retry []string
-	for _, f := range r.failed {
-		retry = append(retry, children[f]...)
+	if !r.tripped {
+		// A source that is down for the roots is down for their
+		// subdomains too: no fallback after the breaker tripped.
+		for _, f := range r.failed {
+			retry = append(retry, children[f]...)
+		}
 	}
 	if len(retry) > 0 {
 		logify.Infof("[%s] %d root quer(ies) failed; falling back to %d individual subdomain quer(ies)", label, len(r.failed), len(retry))
-		r2 := runPassiveQueries(src, label, workers, pause, retry, timeout, add, total, red)
+		r2 := runPassiveQueries(src, label, workers, pause, retry, timeout, add, total, red, onQuery)
 		raw += r2.raw
 		added += r2.added
 		queried += len(retry)
@@ -807,14 +922,26 @@ type passiveResult struct {
 	raw, added int
 	failed     []string
 	lastErr    error
+	// tripped: the source failed passiveBreaker queries in a row and the
+	// rest were not sent.
+	tripped bool
 }
+
+// passiveBreaker is how many queries in a row may fail outright (an error
+// and not a single URL) before a source is given up on for this run. A
+// blocked or broken archive otherwise costs one full timeout for every
+// subdomain of the target -- hours on a large scope -- and returns nothing.
+const passiveBreaker = 6
 
 // runPassiveQueries runs src.Search for every query with a bounded worker
 // pool and returns the queries that failed.
-func runPassiveQueries(src scraper.Source, label string, workers int, pause time.Duration, queries []string, timeout time.Duration, add func(string) bool, total func() int, red *utils.Redactor) passiveResult {
+func runPassiveQueries(src scraper.Source, label string, workers int, pause time.Duration, queries []string, timeout time.Duration, add func(string) bool, total func() int, red *utils.Redactor, onQuery func(raw, added int, err error)) passiveResult {
 	var res passiveResult
 	if len(queries) == 0 {
 		return res
+	}
+	if onQuery == nil {
+		onQuery = func(int, int, error) {}
 	}
 	// -timeout bounds one request. A source that pages through an archive
 	// or queries several indexes needs many requests per query, and says
@@ -835,6 +962,8 @@ func runPassiveQueries(src scraper.Source, label string, workers int, pause time
 		wg       sync.WaitGroup
 		failedMu sync.Mutex
 		failed   []string
+		streak   int // queries in a row that failed outright
+		unsent   int
 	)
 	for i := 0; i < max(1, workers); i++ {
 		wg.Add(1)
@@ -843,6 +972,17 @@ func runPassiveQueries(src scraper.Source, label string, workers int, pause time
 			client := scraper.NewSession(int(timeout / time.Second))
 			first := true
 			for q := range jobs {
+				failedMu.Lock()
+				tripped := res.tripped
+				if tripped {
+					failed = append(failed, q)
+					unsent++
+				}
+				failedMu.Unlock()
+				if tripped {
+					onQuery(0, 0, errBreaker)
+					continue
+				}
 				if !first {
 					time.Sleep(pause)
 				}
@@ -866,7 +1006,20 @@ func runPassiveQueries(src scraper.Source, label string, workers int, pause time
 					failed = append(failed, q)
 					res.lastErr = err
 				}
+				if err != nil && len(urls) == 0 {
+					streak++
+				} else {
+					streak = 0
+				}
+				justTripped := false
+				if streak >= passiveBreaker && !res.tripped {
+					res.tripped, justTripped = true, true
+				}
 				failedMu.Unlock()
+				onQuery(len(urls), n, err)
+				if justTripped {
+					logify.Errorf("[%s] %s failed %d queries in a row: giving up on it for this run (retest it later)", label, src.Name(), passiveBreaker)
+				}
 				if err != nil {
 					logify.Errorf("[%s-W%02d] %s failed for %s (%d partial URL(s) kept): %s", label, id, src.Name(), q, len(urls), red.Error(err))
 					continue
@@ -877,8 +1030,15 @@ func runPassiveQueries(src scraper.Source, label string, workers int, pause time
 	}
 	wg.Wait()
 	res.failed = failed
+	if res.tripped && res.lastErr != nil {
+		res.lastErr = fmt.Errorf("gave up after %d failed queries in a row (%d not sent); last error: %w", passiveBreaker, unsent, res.lastErr)
+	}
 	return res
 }
+
+// errBreaker marks a query that was not sent because its source had been
+// given up on.
+var errBreaker = errors.New("not sent: the source kept failing")
 
 // collapseQueries normalizes queries to bare hostnames (dropping any :port,
 // scheme or path, which archive lookups can't use) and splits them into the
