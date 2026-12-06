@@ -6,3 +6,9 @@
 # matches the oneClick/ source directory, silently ignoring every new file
 # added there. Re-include the directory explicitly.
 !/oneClick/
+
+# Per-tool API key files: never commit them. Each tool creates an empty one
+# on first run; copy entries from the config.example.yaml next to it.
+/SubEnum/cmd/subenum/config.yaml
+/URLEnum/cmd/URLEnum/config.yaml
+/DomEnum/cmd/DomEnum/config.yaml

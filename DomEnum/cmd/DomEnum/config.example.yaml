@@ -1,0 +1,7 @@
+# API keys for DomEnum's passive sources. Copy what you have into config.yaml
+# next to this file (config.yaml is git-ignored). crtsh needs no key.
+config:
+  whoisfreaks:   # https://whoisfreaks.com/ (free tier, paginated)
+    - YOUR_KEY
+  whoisxmlapi:   # https://user.whoisxmlapi.com/products (paid)
+    - YOUR_KEY
