@@ -71,6 +71,6 @@ func normalizeDomainForCrtsh(domain string) string {
 		return ""
 	}
 
-	return fmt.Sprintf(parsedDomain.Domain + "." + parsedDomain.TLD)
+	return parsedDomain.Domain + "." + parsedDomain.TLD
 
 }
