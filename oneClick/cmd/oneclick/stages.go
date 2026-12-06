@@ -75,6 +75,7 @@ func (p *pipeline) stageSubdomains() {
 		// SubEnum writes to its own file, which is then merged: a re-run
 		// after a failure must never wipe hosts later stages added.
 		outFile := p.statePath("subenum_out.txt")
+		_ = os.Remove(statsFile) // never report an earlier run's counts as this one's
 		args := []string{"-i", inputPath, "-o", outFile, "-c", strconv.Itoa(conc), "-timeout", strconv.Itoa(p.cfg.Timeout), "-stats", statsFile}
 		if p.cfg.Active {
 			args = append(args, "-active")
@@ -591,6 +592,8 @@ func (p *pipeline) runURLEnum(seeds []string, hostsFile, statsFile string, passi
 		"-scope", p.path("input_domains.txt"),
 	}
 	if statsFile != "" {
+		// Never report an earlier run's counts as this one's.
+		_ = os.Remove(statsFile)
 		args = append(args, "-stats", statsFile)
 	}
 	if passive {
@@ -886,8 +889,10 @@ func (p *pipeline) stageFollowups() {
 				}
 			}
 			_ = writeLines(hostsFile, uniqueSorted(hosts))
-			rc = p.runURLEnum(seeds, hostsFile, "", false)
+			roundStats := filepath.Join(p.out, "stats", fmt.Sprintf("urlenum_round%d.json", round+1))
+			rc = p.runURLEnum(seeds, hostsFile, roundStats, false)
 			p.mergeIntoURLs()
+			printToolStats(roundStats)
 		}
 		p.runJS()
 		p.reportJS()

@@ -243,9 +243,12 @@ and combine freely. Things worth knowing:
   requested over HTTP next to random sibling names and kept when the server answers it
   differently. Dangling aliases (NXDOMAIN with a CNAME) are kept too -- they are the takeover
   candidates.
-- **Results are written as the run goes** (`-o` is rewritten atomically after every step), so an
-  interrupted run keeps what it found. The exit code is 1 only for a fatal problem (unreadable
-  input/wordlist/config); a failed source is recorded in `-stats` and the run continues.
+- **Results are written as the run goes** (`-o` is rewritten atomically after every step, and
+  DNS brute-force keeps names as they resolve), so an interrupted run keeps what it found. On
+  Ctrl+C or SIGTERM the names and the `-stats` report are written before exiting (code 130):
+  sources that were still running are listed as stopped, later steps as not reached. The exit
+  code is 1 only for a fatal problem (unreadable input/wordlist/config); a failed source is
+  recorded in `-stats` and the run continues.
 - **API keys** go in `config.yaml` next to the binary's source (template:
   `config.example.yaml`), or in the directory named by the `F` environment variable. Key values
   are removed from every log line, error and the stats file. Requests to the sources verify TLS
@@ -314,6 +317,10 @@ go run . -seeds live.txt -scope roots.txt -no-passive -active -o urls.txt       
 - Results are written to `-o` as the run goes (atomic rewrite after every phase), URLs are
   de-duplicated across scheme and across numeric/UUID path segments, and the exit code is 1 on
   a fatal error. API keys never appear in logs or the stats file.
+- On Ctrl+C or SIGTERM the URLs and the `-stats` report are written before exiting (code 130):
+  sources still running are listed with what they had returned, later methods as not reached.
+- A passive source that fails 6 queries in a row without returning a single URL is given up on
+  for the rest of the run (and listed as failed), instead of costing one timeout per subdomain.
 - Passive enumeration takes a few minutes; active enumeration can take much longer -- give
   headless browsing a reasonable `-timeout`.
 
@@ -410,7 +417,9 @@ shared model of the target that is saved under `state/` as it grows. Consequence
 - **Resume continues, it does not restart.** `oneclick -resume <dir>` restores the settings,
   skips finished stages and carries on with the hosts, ports and JS files not covered yet. A
   stage whose tool failed is *not* marked done and runs again. Ctrl+C stops the running tool
-  (and its headless browser), saves, and prints the resume command.
+  (and its headless browser), saves, and prints the resume command. A tool stopped by
+  `-max-stage-time` still writes its results and per-source counts, so the report shows which
+  source was slow.
 - **Scope is enforced everywhere.** The targets given with `-d`/`-f` are the scope: nothing
   outside them or their subdomains is resolved, probed or crawled. `-exclude` removes hosts,
   wildcards, IPs or CIDRs from it for every tool.

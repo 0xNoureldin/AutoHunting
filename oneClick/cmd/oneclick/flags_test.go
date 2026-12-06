@@ -192,3 +192,56 @@ func TestRedactingLogWriter(t *testing.T) {
 		t.Errorf("redactError = %q", got)
 	}
 }
+
+func TestMergeRunsAddsUpOneLinePerSource(t *testing.T) {
+	main := []*sourceStat{
+		{Stage: "urls", Source: "urlscan", Status: statOK, Queries: 1, Raw: 76, Valid: 76, New: 20},
+		{Stage: "urls", Source: "commoncrawl", Status: statPartial, Queries: 9, Failed: 7, Raw: 488, Valid: 488, New: 400, Error: "the run was stopped before this finished"},
+		{Stage: "urls", Source: "webarchive", Status: statError, Queries: 7, Failed: 7, Error: "HTTP 403"},
+		{Stage: "urls", Source: "sitemap.xml", Status: statError, Error: "not reached: the run was stopped first"},
+		{Stage: "urls", Source: "robots.txt", Status: statOK, Queries: 5, Raw: 10, Valid: 10, New: 10},
+		{Stage: "urls", Source: "crawl", Status: statSkipped, Reason: "disabled (needs -active)"},
+		{Stage: "urls", Source: "fuzz", Status: statSkipped, Reason: "disabled (needs -w wordlist)"},
+	}
+	round := []*sourceStat{
+		{Stage: "urls", Source: "urlscan", Status: statSkipped, Reason: "disabled (-no-passive)"},
+		{Stage: "urls", Source: "commoncrawl", Status: statSkipped, Reason: "disabled (-no-passive)"},
+		{Stage: "urls", Source: "webarchive", Status: statSkipped, Reason: "disabled (-no-passive)"},
+		{Stage: "urls", Source: "sitemap.xml", Status: statOK, Queries: 27, Raw: 44893, Valid: 44893, New: 20361},
+		{Stage: "urls", Source: "robots.txt", Status: statOK, Queries: 27, Raw: 100, Valid: 100, New: 48},
+		{Stage: "urls", Source: "crawl", Status: statOK, Queries: 3, Raw: 30, Valid: 30, New: 12},
+		{Stage: "urls", Source: "fuzz", Status: statSkipped, Reason: "disabled (needs -w wordlist)"},
+	}
+	got := map[string]*sourceStat{}
+	merged := mergeRuns([][]*sourceStat{main, round})
+	for _, e := range merged {
+		if _, dup := got[e.Source]; dup {
+			t.Errorf("%s is listed twice", e.Source)
+		}
+		got[e.Source] = e
+	}
+	if len(merged) != 7 {
+		t.Errorf("%d entries, want 7", len(merged))
+	}
+	check := func(name, status string, raw, queries int) {
+		t.Helper()
+		e := got[name]
+		if e == nil || e.Status != status || e.Raw != raw || e.Queries != queries {
+			t.Errorf("%s = %+v, want status %q raw %d queries %d", name, e, status, raw, queries)
+		}
+	}
+	check("urlscan", statOK, 76, 1)              // skipped in the round: unchanged
+	check("commoncrawl", statPartial, 488, 9)    // cut short stays partial
+	check("webarchive", statError, 0, 7)         // failed stays failed
+	check("sitemap.xml", statPartial, 44893, 27) // not reached, then done by the round: results, but flagged
+	check("robots.txt", statOK, 110, 32)         // both runs added up
+	check("crawl", statOK, 30, 3)                // only ran in the round
+	check("fuzz", statSkipped, 0, 0)
+	if !strings.Contains(got["sitemap.xml"].Error, "not reached") {
+		t.Errorf("sitemap.xml lost the reason it is flagged: %q", got["sitemap.xml"].Error)
+	}
+	// The inputs are not modified (they are re-read on every report).
+	if main[4].Raw != 10 {
+		t.Error("mergeRuns changed its input")
+	}
+}

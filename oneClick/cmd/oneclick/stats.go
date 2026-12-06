@@ -146,13 +146,25 @@ var stageOrder = []string{"subdomains", "ranges", "dns", "ports", "http", "403",
 // collectStats merges every stats file in dir (in pipeline order).
 func collectStats(dir string) []*sourceStat {
 	var all []*sourceStat
-	for _, name := range []string{"subenum.json", "oneclick.json", "urlenum.json"} {
+	for _, name := range []string{"subenum.json", "oneclick.json"} {
 		f, err := readStatsFile(filepath.Join(dir, name))
 		if err != nil {
 			continue
 		}
 		all = append(all, f.Entries...)
 	}
+	// URLEnum runs once for the whole target and once more per follow-up
+	// round: one line per source, with the runs added up.
+	urlFiles := []string{filepath.Join(dir, "urlenum.json")}
+	rounds, _ := filepath.Glob(filepath.Join(dir, "urlenum_round*.json"))
+	sort.Strings(rounds)
+	var runs [][]*sourceStat
+	for _, path := range append(urlFiles, rounds...) {
+		if f, err := readStatsFile(path); err == nil {
+			runs = append(runs, f.Entries)
+		}
+	}
+	all = append(all, mergeRuns(runs)...)
 	rank := map[string]int{}
 	for i, s := range stageOrder {
 		rank[s] = i
@@ -169,6 +181,59 @@ func collectStats(dir string) []*sourceStat {
 		return ri < rj
 	})
 	return all
+}
+
+// mergeRuns adds up the entries of several runs of the same tool, one
+// entry per (stage, source). A source that was skipped in one run and ran
+// in another counts as having run; a source that failed or was cut short
+// in any run is never reported better than "partial".
+func mergeRuns(runs [][]*sourceStat) []*sourceStat {
+	type key struct{ stage, source string }
+	idx := map[key]*sourceStat{}
+	troubled := map[key]bool{}
+	var out []*sourceStat
+	for _, entries := range runs {
+		for _, e := range entries {
+			k := key{e.Stage, e.Source}
+			cur, ok := idx[k]
+			if !ok {
+				c := *e
+				idx[k] = &c
+				out = append(out, &c)
+				troubled[k] = e.Status == statError || e.Status == statPartial
+				continue
+			}
+			switch {
+			case e.Status == statSkipped:
+				continue // the earlier entry already says more
+			case cur.Status == statSkipped:
+				*cur = *e
+				troubled[k] = e.Status == statError || e.Status == statPartial
+				continue
+			}
+			troubled[k] = troubled[k] || e.Status == statError || e.Status == statPartial
+			cur.Queries += e.Queries
+			cur.Failed += e.Failed
+			cur.Raw += e.Raw
+			cur.Valid += e.Valid
+			cur.New += e.New
+			cur.DurationMs += e.DurationMs
+			if e.Error != "" {
+				cur.Error = e.Error
+			}
+			switch {
+			case cur.Raw == 0 && troubled[k]:
+				cur.Status = statError
+			case troubled[k]:
+				cur.Status = statPartial
+			case cur.Raw == 0:
+				cur.Status = statEmpty
+			default:
+				cur.Status = statOK
+			}
+		}
+	}
+	return out
 }
 
 // renderStats formats entries as the source_stats.txt report.
