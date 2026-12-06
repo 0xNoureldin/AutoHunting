@@ -48,7 +48,7 @@ func TestSearchWithDiagnosticsSurfacesHTTPErrors(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := searchWithDiagnostics(fakeSource{srv.URL}, "example.com", srv.Client())
+	_, err := searchWithDiagnostics(fakeSource{srv.URL}, "example.com", srv.Client(), time.Minute)
 	if err == nil {
 		t.Fatal("a 0-result run that hit HTTP 429 should be reported as an error")
 	}

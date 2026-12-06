@@ -125,12 +125,15 @@ func TestProbeSubdomainsFiltersWildcardDNS(t *testing.T) {
 // several), or it can never correctly test for a wildcard one level below
 // the target domain regardless of what the fake DNS server answers.
 func TestDetectWildcardUsesASingleValidLabel(t *testing.T) {
-	var gotName string
+	var mu sync.Mutex
+	var lastName string
 	addr := startFakeDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
 		if len(r.Question) == 1 {
-			gotName = r.Question[0].Name
+			mu.Lock()
+			lastName = r.Question[0].Name
+			mu.Unlock()
 			m.Answer = append(m.Answer, &dns.A{
 				Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
 				A:   net.ParseIP("5.6.7.8"),
@@ -144,6 +147,9 @@ func TestDetectWildcardUsesASingleValidLabel(t *testing.T) {
 	defer func() { client.DefaultResolvers = origResolvers }()
 
 	_, ok := detectWildcard("fake1.test.local")
+	mu.Lock()
+	gotName := lastName
+	mu.Unlock()
 	if !ok {
 		t.Fatalf("expected detectWildcard to succeed against a server that answers every query, got ok=false (queried name: %q)", gotName)
 	}
@@ -182,6 +188,8 @@ func TestRunDnsProbeStopsOnNXDOMAIN(t *testing.T) {
 	if len(res.Results) != 0 {
 		t.Fatalf("expected no results, got %v", res.Results)
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	if queries != 1 {
 		t.Fatalf("expected exactly 1 query (stop at first NXDOMAIN), got %d", queries)
 	}

@@ -24,7 +24,12 @@ var DefaultResolvers = []string{
 type Result struct {
 	RecordName string
 	Values     []string
-	DNStatus   string // NXDOMAIN, NOERROR, REFUSED, ...
+	// CNAMEs holds the targets of the CNAME records in the answer section
+	// (they are also part of Values). A response with DNStatus NXDOMAIN and
+	// a non-empty CNAMEs is a dangling CNAME: the name exists and points at
+	// a target that no longer does.
+	CNAMEs   []string
+	DNStatus string // NXDOMAIN, NOERROR, REFUSED, ...
 }
 
 func Query(host string, timeout int, record uint16, resolver string) (*Result, error) {
@@ -49,7 +54,7 @@ func Query(host string, timeout int, record uint16, resolver string) (*Result, e
 		return nil, err
 	}
 
-	var values []string
+	var values, cnames []string
 	for _, rr := range msg.Answer {
 		switch v := rr.(type) {
 		case *dns.A:
@@ -58,6 +63,7 @@ func Query(host string, timeout int, record uint16, resolver string) (*Result, e
 			values = append(values, v.AAAA.String())
 		case *dns.CNAME:
 			values = append(values, v.Target)
+			cnames = append(cnames, v.Target)
 		case *dns.MX:
 			values = append(values, fmt.Sprintf("%d %s", v.Preference, v.Mx))
 		case *dns.NS:
@@ -67,6 +73,7 @@ func Query(host string, timeout int, record uint16, resolver string) (*Result, e
 	return &Result{
 		RecordName: dns.TypeToString[record],
 		Values:     values,
+		CNAMEs:     cnames,
 		DNStatus:   convertStatusToString(msg.Rcode),
 	}, nil
 }

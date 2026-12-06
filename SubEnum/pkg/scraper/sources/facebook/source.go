@@ -41,6 +41,9 @@ const (
 	domainsUrl     = "https://graph.facebook.com/certificates?fields=domains&access_token=%s&query=%s&limit=" + domainsPerPage
 )
 
+// authClient fetches the access token (see FetchAccessToken).
+var authClient = &http.Client{Timeout: 30 * time.Second}
+
 func New(apiKeys []string) *Source {
 	keys := make([]apiKey, 0)
 	for _, key := range apiKeys {
@@ -62,14 +65,17 @@ func (k *apiKey) FetchAccessToken() {
 		return
 	}
 
-	resp, err := http.Get(fmt.Sprintf(authUrl, k.AppID, k.Secret))
+	// This runs while the sources are being set up, outside the runner's
+	// per-source deadline: http.Get has no timeout at all, so a stalled
+	// connection here used to hang the whole tool before it had started.
+	resp, err := authClient.Get(fmt.Sprintf(authUrl, k.AppID, k.Secret))
 	if err != nil {
 		k.Error = err
 		return
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		k.Error = err
 		return

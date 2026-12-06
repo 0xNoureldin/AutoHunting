@@ -3,9 +3,10 @@ package dnsprobe
 import (
 	cryptorand "crypto/rand"
 	"encoding/hex"
-	"math/rand"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cyinnove/logify"
 	"github.com/miekg/dns"
@@ -13,10 +14,51 @@ import (
 	"subenum/pkg/client"
 )
 
+// ProbeResult is the outcome of resolving one candidate.
 type ProbeResult struct {
-	Host    string
+	Host string
+	// Results is non-empty when the candidate is alive: it has an answer
+	// that is not just its parent zone's wildcard.
 	Results []*client.Result
+	// Dangling is set (together with Results) when the answer was NXDOMAIN
+	// but still carried a CNAME: the name exists and points at a target
+	// that no longer does -- a subdomain-takeover candidate.
+	Dangling bool
+	// Wildcard is set (and Results left empty) when the candidate does
+	// resolve, but only to what the wildcard of Zone hands out for any
+	// name, so DNS alone can't tell whether it is a real host.
+	Wildcard bool
+	// WildcardDangling narrows Wildcard: the wildcard answer itself is a
+	// dangling CNAME, so there is no address an HTTP check could talk to.
+	WildcardDangling bool
+	// Zone is the candidate's parent zone (set when Wildcard is).
+	Zone string
 }
+
+// Report is what one Probe run found.
+type Report struct {
+	// Alive lists, in input order, every candidate with a DNS answer of its
+	// own: an A or AAAA record, a CNAME chain, or a dangling CNAME.
+	Alive []string
+	// Dangling maps the subset of Alive that are dangling CNAMEs (NXDOMAIN
+	// rcode with a CNAME in the answer) to their CNAME target(s).
+	Dangling map[string]string
+	// Wildcard maps a wildcard zone to the candidates under it whose answer
+	// equals the wildcard's (input order, deduplicated, at most
+	// MaxWildcardCandidates per zone). DNS can't tell these apart from
+	// names that don't exist; ValidateWildcardHTTP can.
+	Wildcard map[string][]string
+	// WildcardTotal counts every wildcard-only candidate, including the ones
+	// dropped by the per-zone cap and the ones under a dangling wildcard.
+	WildcardTotal int
+	// DanglingWildcards maps zones whose wildcard record is itself a
+	// dangling CNAME to its target(s).
+	DanglingWildcards map[string]string
+}
+
+// MaxWildcardCandidates caps how many wildcard-only candidates per zone are
+// kept for HTTP validation.
+const MaxWildcardCandidates = 2000
 
 // wildcardSamples is how many random, guaranteed-absent names are resolved
 // per zone to learn what its wildcard record answers with. A CDN-backed
@@ -37,15 +79,21 @@ type wildcardCache struct {
 }
 
 type wildcardEntry struct {
-	once   sync.Once
-	values map[string]struct{} // nil: zone has no wildcard
+	once sync.Once
+	mu   sync.RWMutex
+	// values is nil when the zone has no wildcard.
+	values map[string]struct{}
+	// dangling: the wildcard is a CNAME to a target that doesn't exist
+	// (random names answer NXDOMAIN, yet with a CNAME record).
+	dangling bool
+	target   string
 }
 
 func newWildcardCache() *wildcardCache {
 	return &wildcardCache{zones: make(map[string]*wildcardEntry)}
 }
 
-func (c *wildcardCache) get(zone string, timeout int) map[string]struct{} {
+func (c *wildcardCache) get(zone string, timeout int) *wildcardEntry {
 	c.mu.Lock()
 	e, ok := c.zones[zone]
 	if !ok {
@@ -55,74 +103,217 @@ func (c *wildcardCache) get(zone string, timeout int) map[string]struct{} {
 	c.mu.Unlock()
 
 	e.once.Do(func() {
-		e.values = detectWildcardValues(zone, timeout)
-		if e.values != nil {
-			logify.Infof("Wildcard DNS detected for *.%s -- filtering candidates that only resolve to it", zone)
+		values, dangling, target := detectWildcardValues(zone, timeout)
+		e.mu.Lock()
+		e.values, e.dangling, e.target = values, dangling, target
+		e.mu.Unlock()
+		switch {
+		case values == nil:
+		case dangling:
+			logify.Infof("Dangling wildcard CNAME detected: *.%s -> %s does not exist (takeover candidate for every name under it) -- filtering candidates that only match it", zone, target)
+		default:
+			logify.Infof("Wildcard DNS detected for *.%s -- candidates that only resolve to it are checked over HTTP instead", zone)
 		}
 	})
-	return e.values
+	return e
 }
 
-// runDnsProbe resolves host and reports it alive only when it has an A
-// answer that isn't just its parent zone's wildcard.
-//
-// Resolvers are only tried in turn while they fail to give a definitive
-// answer (network error, SERVFAIL, REFUSED). NXDOMAIN or NOERROR is the
-// answer: asking the remaining resolvers the same question used to cost up
-// to 8 round trips for every non-existent candidate -- i.e. for nearly
-// every word in a brute-force wordlist.
-func runDnsProbe(timeout int, host string, wc *wildcardCache) *ProbeResult {
-	var results []*client.Result
+// exists reports whether the zone has a wildcard record.
+func (e *wildcardEntry) exists() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.values != nil
+}
 
-	// client.Query only errors on a genuine network/transport failure
-	// (timeout, connection refused, ...). Track it per host rather than per
-	// resolver attempt: one flaky resolver among several shouldn't be
-	// reported as if the whole probe failed.
-	var queryErr error
-	answered := false
+// matches reports whether result is just the zone's wildcard answer.
+func (e *wildcardEntry) matches(result *client.Result) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return isWildcardAnswer(result, e.values)
+}
 
-resolvers:
-	for _, r := range client.DefaultResolvers {
-		result, err := client.Query(host, timeout, dns.TypeA, r)
-		if err != nil {
-			queryErr = err
-			continue
-		}
-		if result == nil {
-			continue
-		}
+// add records more values the zone's wildcard was seen answering with.
+func (e *wildcardEntry) add(values []string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.values == nil {
+		return
+	}
+	for _, v := range values {
+		e.values[strings.ToLower(v)] = struct{}{}
+	}
+}
 
-		switch result.DNStatus {
-		case "NXDOMAIN":
-			answered = true
-			break resolvers
-		case "NOERROR":
-			answered = true
-			if len(result.Values) > 0 && !isWildcardAnswer(result, wc.get(parentZone(host), timeout)) {
-				results = append(results, result)
+// danglingZones returns the zones whose wildcard is a dangling CNAME.
+func (c *wildcardCache) danglingZones() map[string]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out map[string]string
+	for zone, e := range c.zones {
+		e.mu.RLock()
+		if e.values != nil && e.dangling {
+			if out == nil {
+				out = make(map[string]string)
 			}
-			break resolvers
-		default:
-			// SERVFAIL / REFUSED / ...: this resolver couldn't answer, try
-			// the next one.
-			continue
+			out[zone] = e.target
 		}
+		e.mu.RUnlock()
 	}
-
-	if !answered && queryErr != nil {
-		logify.Errorf("DNS probe for %s: every resolver failed, last error: %v", host, queryErr)
-	}
-
-	return &ProbeResult{
-		Host:    host,
-		Results: results,
-	}
+	return out
 }
 
-// ProbeSubdomains concurrently probes a list of subdomains and returns only the alive ones
-func ProbeSubdomains(subdomains []string, timeout int, concurrency int) []string {
-	if len(subdomains) == 0 {
-		return []string{}
+// resolverCursor rotates the resolver each lookup starts with. Every lookup
+// used to start at the first resolver, so one provider took the whole load
+// of a brute-force run (and its rate limiting decided the run's accuracy).
+var resolverCursor atomic.Uint32
+
+func nextResolverStart() int {
+	return int((resolverCursor.Add(1) - 1) % (1 << 30))
+}
+
+// queryResolver asks one resolver about host. It returns nil when the
+// resolver gave no definitive answer (SERVFAIL, REFUSED, ...), and an
+// error only on a genuine network/transport failure (timeout, connection
+// refused, ...).
+//
+// When the A query comes back NOERROR without any record (the name exists,
+// it just has no A record), AAAA is asked on the same resolver and that
+// answer is returned instead if it has one: an IPv6-only host is alive too.
+func queryResolver(resolver, host string, timeout int) (*client.Result, error) {
+	result, err := client.Query(host, timeout, dns.TypeA, resolver)
+	if err != nil || result == nil {
+		return nil, err
+	}
+	switch result.DNStatus {
+	case "NXDOMAIN":
+		return result, nil
+	case "NOERROR":
+		if len(result.Values) == 0 {
+			v6, err := client.Query(host, timeout, dns.TypeAAAA, resolver)
+			if err == nil && v6 != nil && v6.DNStatus == "NOERROR" && len(v6.Values) > 0 {
+				return v6, nil
+			}
+		}
+		return result, nil
+	}
+	return nil, nil
+}
+
+// lookup resolves host, trying the resolvers in turn from index start (mod
+// the number of resolvers) until one gives a definitive answer. It returns
+// that answer and the resolver it came from, or nil when none answered,
+// with the last transport error if there was one.
+//
+// Resolvers are only tried in turn while they fail to answer (network
+// error, SERVFAIL, REFUSED). NXDOMAIN or NOERROR is the answer: asking the
+// remaining resolvers the same question used to cost up to 8 round trips
+// for every non-existent candidate -- i.e. for nearly every word in a
+// brute-force wordlist.
+func lookup(host string, timeout int, start int) (*client.Result, string, error) {
+	resolvers := client.DefaultResolvers
+	n := len(resolvers)
+	if n == 0 {
+		return nil, "", nil
+	}
+	start = ((start % n) + n) % n
+
+	// Track the error per host rather than per resolver attempt: one flaky
+	// resolver among several shouldn't be reported as if the whole probe
+	// failed.
+	var lastErr error
+	for i := 0; i < n; i++ {
+		r := resolvers[(start+i)%n]
+		result, err := queryResolver(r, host, timeout)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if result != nil {
+			return result, r, nil
+		}
+	}
+	return nil, "", lastErr
+}
+
+// isDangling reports whether result is a dangling CNAME: rcode NXDOMAIN,
+// yet a CNAME record in the answer section. The queried name exists and
+// points at a target that doesn't.
+func isDangling(result *client.Result) bool {
+	return result != nil && result.DNStatus == "NXDOMAIN" && len(result.CNAMEs) > 0
+}
+
+// hasAnswer reports whether result says the queried name exists with data:
+// an address record, a CNAME chain, or a dangling CNAME.
+func hasAnswer(result *client.Result) bool {
+	if result == nil {
+		return false
+	}
+	switch result.DNStatus {
+	case "NOERROR":
+		return len(result.Values) > 0
+	case "NXDOMAIN":
+		return len(result.CNAMEs) > 0
+	}
+	return false
+}
+
+// runDnsProbe resolves host and reports it alive only when it has an answer
+// (A, AAAA, or a CNAME -- dangling or not) that isn't just its parent
+// zone's wildcard.
+func runDnsProbe(timeout int, host string, wc *wildcardCache) *ProbeResult {
+	pr := &ProbeResult{Host: host}
+
+	result, resolver, err := lookup(host, timeout, nextResolverStart())
+	if result == nil {
+		if err != nil {
+			logify.Errorf("DNS probe for %s: every resolver failed, last error: %v", host, err)
+		}
+		return pr
+	}
+	if !hasAnswer(result) {
+		return pr
+	}
+
+	zone := parentZone(host)
+	wild := wc.get(zone, timeout)
+	if wild.exists() && !wild.matches(result) {
+		// Lookups rotate over the resolvers, and a wildcard backed by a CDN
+		// or GeoDNS pool answers differently depending on who asks: the
+		// zone's samples may all have come from other resolvers. Before
+		// trusting the mismatch, ask the resolver that answered for this
+		// candidate what a random name under the zone gets from it.
+		if label, err := randomLabel(); err == nil {
+			if sample, _ := queryResolver(resolver, label+"."+zone, timeout); hasAnswer(sample) {
+				wild.add(sample.Values)
+			}
+		}
+	}
+	if wild.matches(result) {
+		pr.Wildcard = true
+		pr.WildcardDangling = isDangling(result)
+		pr.Zone = zone
+		return pr
+	}
+
+	pr.Results = append(pr.Results, result)
+	pr.Dangling = isDangling(result)
+	return pr
+}
+
+// Candidate states kept per input index by Probe.
+const (
+	stateDead uint8 = iota
+	stateAlive
+	stateWildcard
+)
+
+// Probe concurrently resolves candidates and reports the alive ones, the
+// dangling CNAMEs among them, and the candidates DNS can't decide on
+// because their zone has a wildcard record.
+func Probe(candidates []string, timeout int, concurrency int) *Report {
+	rep := &Report{Alive: []string{}}
+	if len(candidates) == 0 {
+		return rep
 	}
 	if concurrency <= 0 {
 		concurrency = 1
@@ -131,40 +322,104 @@ func ProbeSubdomains(subdomains []string, timeout int, concurrency int) []string
 	semaphore := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	aliveSubdomains := []string{}
+	states := make([]uint8, len(candidates))
 	wc := newWildcardCache()
 
-	// ProbeSubdomains is shared by both the alterx permutation feature and
-	// wordlist DNS brute-force, so "candidate(s)" is used here rather than
-	// "mutation(s)" -- only the former caller actually mutates anything.
-	logify.Infof("Probing %d candidate(s) with concurrency %d", len(subdomains), concurrency)
+	// Probe is shared by the alterx permutation feature, wordlist DNS
+	// brute-force and recursive enumeration, so "candidate(s)" is used here
+	// rather than "mutation(s)" -- only the first caller actually mutates
+	// anything.
+	logify.Infof("Probing %d candidate(s) with concurrency %d", len(candidates), concurrency)
 
-	for _, subdomain := range subdomains {
+	for i, candidate := range candidates {
 		// Acquire before spawning, so a mutation run producing hundreds of
 		// thousands of candidates doesn't park that many goroutines at once.
 		semaphore <- struct{}{}
 		wg.Add(1)
-		go func(host string) {
+		go func(i int, host string) {
 			defer func() {
 				<-semaphore
 				wg.Done()
 			}()
 
 			result := runDnsProbe(timeout, host, wc)
-			if len(result.Results) > 0 {
+			switch {
+			case len(result.Results) > 0 && result.Dangling:
+				target := strings.Join(result.Results[0].CNAMEs, " -> ")
+				logify.Infof("Discovered dangling CNAME (subdomain takeover candidate): %s -> %s (target does not exist)", host, target)
+				mu.Lock()
+				states[i] = stateAlive
+				if rep.Dangling == nil {
+					rep.Dangling = make(map[string]string)
+				}
+				rep.Dangling[host] = target
+				mu.Unlock()
+			case len(result.Results) > 0:
 				logify.Infof("Discovered alive subdomain: %s", host)
 				mu.Lock()
-				aliveSubdomains = append(aliveSubdomains, host)
+				states[i] = stateAlive
+				mu.Unlock()
+			case result.Wildcard:
+				mu.Lock()
+				rep.WildcardTotal++
+				if !result.WildcardDangling {
+					states[i] = stateWildcard
+				}
 				mu.Unlock()
 			}
-		}(subdomain)
+		}(i, candidate)
 	}
 
 	wg.Wait()
 
-	logify.Infof("DNS probing completed: %d/%d alive", len(aliveSubdomains), len(subdomains))
+	seen := make(map[string]struct{})
+	dropped := 0
+	for i, st := range states {
+		host := candidates[i]
+		switch st {
+		case stateAlive:
+			rep.Alive = append(rep.Alive, host)
+		case stateWildcard:
+			if _, dup := seen[host]; dup {
+				continue
+			}
+			zone := parentZone(host)
+			if len(rep.Wildcard[zone]) >= MaxWildcardCandidates {
+				dropped++
+				continue
+			}
+			seen[host] = struct{}{}
+			if rep.Wildcard == nil {
+				rep.Wildcard = make(map[string][]string)
+			}
+			rep.Wildcard[zone] = append(rep.Wildcard[zone], host)
+		}
+	}
+	rep.DanglingWildcards = wc.danglingZones()
 
-	return aliveSubdomains
+	logify.Infof("DNS probing completed: %d/%d alive (%d dangling CNAME, %d matching a wildcard record)", len(rep.Alive), len(candidates), len(rep.Dangling), rep.WildcardTotal)
+	if dropped > 0 {
+		logify.Errorf("Wildcard candidates: %d dropped by the cap of %d per zone -- they are not checked over HTTP", dropped, MaxWildcardCandidates)
+	}
+
+	return rep
+}
+
+// WildcardZones returns the report's wildcard zones, sorted.
+func (r *Report) WildcardZones() []string {
+	zones := make([]string, 0, len(r.Wildcard))
+	for z := range r.Wildcard {
+		zones = append(zones, z)
+	}
+	sort.Strings(zones)
+	return zones
+}
+
+// ProbeSubdomains concurrently probes a list of subdomains and returns only
+// the alive ones (see Probe, which also reports dangling CNAMEs and the
+// wildcard-only candidates).
+func ProbeSubdomains(subdomains []string, timeout int, concurrency int) []string {
+	return Probe(subdomains, timeout, concurrency).Alive
 }
 
 // parentZone strips host's first label: "a.dev.example.com" ->
@@ -199,7 +454,7 @@ func detectWildcard(host string) (*client.Result, bool) {
 		return nil, false
 	}
 	res := queryAnyResolver(label+"."+zone, 10)
-	if res != nil && res.DNStatus == "NOERROR" && len(res.Values) > 0 {
+	if hasAnswer(res) {
 		return res, true
 	}
 	return nil, false
@@ -207,24 +462,37 @@ func detectWildcard(host string) (*client.Result, bool) {
 
 // detectWildcardValues samples several random names under zone and returns
 // the union of every answer value seen, or nil if none resolved.
-func detectWildcardValues(zone string, timeout int) map[string]struct{} {
+//
+// A sample counts as a wildcard answer when it carries data: an address
+// (A, or AAAA for an IPv6-only wildcard), a CNAME chain, or a dangling
+// CNAME -- rcode NXDOMAIN with a CNAME in the answer, which is what
+// "*.zone CNAME deleted-target" looks like. dangling is true when every
+// answering sample was of that last kind; target is the CNAME target seen.
+func detectWildcardValues(zone string, timeout int) (values map[string]struct{}, dangling bool, target string) {
 	if zone == "" {
-		return nil
+		return nil, false, ""
 	}
-	var values map[string]struct{}
+	answered, danglingAnswers := 0, 0
 	for i := 0; i < wildcardSamples; i++ {
 		label, err := randomLabel()
 		if err != nil {
 			continue
 		}
 		res := queryAnyResolver(label+"."+zone, timeout)
-		if res == nil || res.DNStatus != "NOERROR" || len(res.Values) == 0 {
-			// The first sample coming back NXDOMAIN settles it: there's no
+		if !hasAnswer(res) {
+			// The first sample coming back empty settles it: there's no
 			// wildcard, no need to spend more queries confirming.
 			if i == 0 {
-				return nil
+				return nil, false, ""
 			}
 			continue
+		}
+		answered++
+		if isDangling(res) {
+			danglingAnswers++
+			if target == "" {
+				target = strings.Join(res.CNAMEs, " -> ")
+			}
 		}
 		if values == nil {
 			values = make(map[string]struct{})
@@ -233,7 +501,7 @@ func detectWildcardValues(zone string, timeout int) map[string]struct{} {
 			values[strings.ToLower(v)] = struct{}{}
 		}
 	}
-	return values
+	return values, answered > 0 && danglingAnswers == answered, target
 }
 
 // isWildcardAnswer reports whether every value in result is one the zone's
@@ -251,27 +519,13 @@ func isWildcardAnswer(result *client.Result, wildcard map[string]struct{}) bool 
 	return true
 }
 
-// queryAnyResolver tries resolvers (starting from a random one, to spread
-// load) until one gives a definitive answer. A single unreachable resolver
-// used to make wildcard detection silently report "no wildcard", letting
-// every candidate in a wildcarded zone through as alive.
+// queryAnyResolver resolves name the way a candidate is resolved (see
+// lookup), starting from the next resolver in the rotation. A single
+// unreachable resolver used to make wildcard detection silently report "no
+// wildcard", letting every candidate in a wildcarded zone through as alive.
 func queryAnyResolver(name string, timeout int) *client.Result {
-	n := len(client.DefaultResolvers)
-	if n == 0 {
-		return nil
-	}
-	start := rand.Intn(n)
-	for i := 0; i < n; i++ {
-		r := client.DefaultResolvers[(start+i)%n]
-		res, err := client.Query(name, timeout, dns.TypeA, r)
-		if err != nil || res == nil {
-			continue
-		}
-		if res.DNStatus == "NOERROR" || res.DNStatus == "NXDOMAIN" {
-			return res
-		}
-	}
-	return nil
+	res, _, _ := lookup(name, timeout, nextResolverStart())
+	return res
 }
 
 // randomLabel returns a random, fixed-length hex string safe to use as a

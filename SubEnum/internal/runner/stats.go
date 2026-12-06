@@ -78,8 +78,18 @@ func (c *statsCollector) record(name, typ string, raw, valid, added int, dur tim
 	s.DurationMs += dur.Milliseconds()
 	if err != nil {
 		s.Failed++
-		s.Error = truncate(oneLine(err.Error()), 200)
+		// Redact before truncating: a key cut in half by the truncation
+		// would no longer match, and its first half would be stored.
+		s.Error = truncate(oneLine(redactErr(err)), 200)
 	}
+}
+
+// has reports whether an entry (recorded or skipped) exists for name.
+func (c *statsCollector) has(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.entries[name]
+	return ok
 }
 
 func (c *statsCollector) skip(name, typ, reason string) {
