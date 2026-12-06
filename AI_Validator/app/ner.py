@@ -12,7 +12,16 @@ def load_model():
         model_config = hf_config.get("model", {})
 
         model_name = model_config.get("name", "bigcode/starpii")
-        hf_token = hf_config.get("token") or os.environ.get("HUGGINGFACEHUB_API_TOKEN")
+        # The token comes from the environment (HUGGINGFACEHUB_API_TOKEN, or
+        # HF_TOKEN as huggingface_hub names it), never from a committed file.
+        # A token in config.yaml still works as a fallback for local setups.
+        hf_token = (
+            os.environ.get("HUGGINGFACEHUB_API_TOKEN")
+            or os.environ.get("HF_TOKEN")
+            or hf_config.get("token")
+        )
+        if hf_token and not os.environ.get("HUGGINGFACEHUB_API_TOKEN") and not os.environ.get("HF_TOKEN"):
+            print("Warning: using the Hugging Face token from config.yaml -- move it to the HUGGINGFACEHUB_API_TOKEN env var")
 
         print(f"Loading model: {model_name}")
 

@@ -48,3 +48,6 @@ Dockerfile
 
 # Local config (will be created in container)
 config/config.yaml
+
+# Secrets: never bake them into the image
+.env

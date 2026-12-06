@@ -17,7 +17,7 @@ Then run `docker-compose up --build -d` in the root directory of project
 - **Role**: Given a text string, it performs Named Entity Recognition (NER) and returns a list of entities, including secrets / API-like tokens when present.  
 - **Code**: the model pipeline is created in `app/ner.py` via `load_model()`.  
 - **Config and auth**:
-  - Model name and Hugging Face token are read from `config/config.yaml` (`huggingface` section) and/or the `HUGGINGFACEHUB_API_TOKEN` environment variable.
+  - Model name is read from `config/config.yaml` (`huggingface` section). The Hugging Face token is read from the `HUGGINGFACEHUB_API_TOKEN` (or `HF_TOKEN`) environment variable -- put it in a git-ignored `.env` file (see `.env.example`); a `token` in `config.yaml` is only a fallback.
 
 ### 2. API server startup
 
@@ -54,7 +54,7 @@ Then run `docker-compose up --build -d` in the root directory of project
   - `{"status": "healthy", "model_loaded": <true/false>}`.
 - **Docker**:
   - `Dockerfile` builds a Python 3.11 image, installs requirements, copies `main.py` and the `app/` package, and runs `python main.py`.
-  - `docker-compose.yml` maps container port `8000` to host port `9001`, sets the Hugging Face token env var, and defines a healthcheck against `http://localhost:8000/health`.
+  - `docker-compose.yml` maps container port `8000` to host port `9001`, passes the Hugging Face token env var through from your shell or `.env` (never hardcoded), and defines a healthcheck against `http://localhost:8000/health`.
 
 ### 5. How automation should use this service
 

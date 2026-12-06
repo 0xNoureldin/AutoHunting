@@ -8,8 +8,9 @@ services:
       - ./config:/app/config
     environment:
       - PYTHONUNBUFFERED=1
-      - HUGGINGFACEHUB_API_TOKEN=***REMOVED***
-      ##- HUGGINGFACEHUB_API_TOKEN=***REMOVED***
+      # Read from your shell or from a git-ignored .env file next to this one
+      # (see .env.example) -- never hardcode the token here.
+      - HUGGINGFACEHUB_API_TOKEN=${HUGGINGFACEHUB_API_TOKEN:-}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]

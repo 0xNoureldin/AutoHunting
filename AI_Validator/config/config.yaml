@@ -8,8 +8,9 @@ server:
 # Hugging Face configuration (optional)
 # This is for downloading models from Hugging Face Hub
 huggingface:
-  # Set this to your Hugging Face token if you need to access gated models
-  token: "***REMOVED***"
+  # The token is NOT stored here: set HUGGINGFACEHUB_API_TOKEN (or HF_TOKEN) in
+  # the environment -- e.g. in a git-ignored .env file next to docker-compose.yml
+  # (see .env.example). Only needed for gated models such as bigcode/starpii.
   
   # Model configuration
   model:

@@ -1,3 +1,5 @@
 venv/
 venv
 __pycache__
+# Secrets (Hugging Face token) -- see .env.example
+.env
