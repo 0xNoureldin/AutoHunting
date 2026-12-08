@@ -57,19 +57,33 @@ func writeAtomic(path string, fill func(w io.Writer) error) error {
 // renameRetry renames from over to. On Windows a file that something else
 // has open (a sync client such as OneDrive, an antivirus scan, an editor
 // showing it) cannot be replaced for a moment, so the rename is retried
-// for a few seconds before giving up.
+// before giving up -- for up to a minute: a scanner can hold a file of
+// hundreds of MB (urls.txt) that long.
 func renameRetry(from, to string) error {
 	err := os.Rename(from, to)
 	if err == nil || runtime.GOOS != "windows" {
 		return err
 	}
-	for i := 1; i <= 10; i++ {
-		time.Sleep(time.Duration(i*100) * time.Millisecond)
-		if err = os.Rename(from, to); err == nil {
-			return nil
+	return retryFor(renameRetryFor, func() error { return os.Rename(from, to) })
+}
+
+// renameRetryFor is how long renameRetry keeps trying on Windows.
+const renameRetryFor = time.Minute
+
+// retryFor calls try until it succeeds or d has passed, waiting a little
+// longer after each failure (100ms, doubling, at most 2s). It returns the
+// last error.
+func retryFor(d time.Duration, try func() error) error {
+	deadline := time.Now().Add(d)
+	wait := 100 * time.Millisecond
+	for {
+		time.Sleep(wait)
+		err := try()
+		if err == nil || time.Now().After(deadline) {
+			return err
 		}
+		wait = min(wait*2, 2*time.Second)
 	}
-	return err
 }
 
 // inSyncedFolder reports whether dir is inside a folder a cloud sync

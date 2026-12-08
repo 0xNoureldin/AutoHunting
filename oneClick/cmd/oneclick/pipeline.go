@@ -69,6 +69,9 @@ type pipeline struct {
 	learned    int             // in-scope names learned from certificates, CSP and redirects
 	catSig     string          // subdomains.txt and urls.txt as of the last category refresh
 	sum        summary
+
+	pending  map[string]toolOutput // tool outputs whose merge failed, by file (see merge.go)
+	problems map[string]string     // what makes the results incomplete, listed at the end
 }
 
 // summary collects the numbers for SUMMARY.txt and the report.

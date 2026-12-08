@@ -92,6 +92,13 @@ shared model of the target that is saved under `state/` as it grows. Consequence
   Windows with Ctrl+Break) and get 90 seconds to save before they are killed. Synced folders
   (OneDrive, Dropbox, Google Drive, iCloud) can lock files while uploading: oneClick retries,
   but warns at the start; prefer an output folder outside them (`-o C:\recon\target`).
+- **Nothing a tool found is lost.** SubEnum and URLEnum write to their own files in `state/`,
+  which are merged into `subdomains.txt` and `urls.txt` (URLs of any length, millions of them).
+  A merge that fails is tried again before every later stage, a tool that runs again never
+  writes over output that is not merged yet, every run starts by merging what an earlier one
+  could not, and the report checks once more. Anything that still makes the results incomplete
+  is listed in red at the end, at the top of `SUMMARY.txt` and `report.html`, with what to do,
+  and the exit code is 2.
 - **Scope is enforced everywhere.** The targets given with `-d`/`-f` are the scope: nothing
   outside them or their subdomains is resolved, probed or crawled. `-exclude` removes hosts,
   wildcards, IPs or CIDRs from it for every tool.
@@ -204,6 +211,9 @@ digest is printed right away. Sources that returned 0 results or failed are list
   scope; oneClick never tests them.
 - A run directory written by an older oneClick version cannot be resumed by this one (the
   pipeline changed); start a new run.
+- **`urls.txt` much smaller than `state/urlenum_out.txt`?** Versions before this fix lost all
+  of URLEnum's URLs when one of them was longer than 1 MB. `oneclick -resume <dir>` with this
+  version adds them to `urls.txt` and analyzes the JS files that were missed.
 - With `-proxy`, raw port scanning is skipped (it cannot go through an HTTP proxy) and the
   default web ports are probed instead.
 

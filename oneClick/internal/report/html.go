@@ -54,6 +54,7 @@ type (
 		JS       template.JS
 		Targets  []string
 		Meta     []string
+		Problems []string
 		Nav      []navItem
 		Counts   []countView
 		Diff     *diffView
@@ -152,6 +153,7 @@ func newPage(d Data) *pageView {
 	if d.Mode != "" {
 		p.Meta = append(p.Meta, "Mode: "+d.Mode)
 	}
+	p.Problems = d.Problems
 
 	for _, c := range d.Counts {
 		p.Counts = append(p.Counts, countView{Label: c.Label, Value: commas(c.Value), File: c.File, Zero: c.Value == 0})
@@ -517,7 +519,11 @@ const pageHTML = `<!DOCTYPE html>
 {{end}}{{if .Meta}}<p class="meta">{{range $i, $m := .Meta}}{{if $i}} · {{end}}{{$m}}{{end}}</p>
 {{end}}<nav aria-label="Sections">{{range .Nav}}<a href="{{.Href}}">{{.Label}} <span class="n">{{.Count}}</span></a>{{end}}</nav>
 </header>
-{{if .Counts}}
+{{if .Problems}}<section id="problems" class="problems" role="alert">
+<h2>The results are incomplete</h2>
+<ul>{{range .Problems}}<li>{{.}}</li>{{end}}</ul>
+</section>
+{{end}}{{if .Counts}}
 <section id="counts" class="tiles" aria-label="Totals">
 {{range .Counts}}{{if .File}}<a class="tile{{if .Zero}} zero{{end}}" href="{{.File}}"><b>{{.Value}}</b><span>{{.Label}}</span></a>
 {{else}}<div class="tile{{if .Zero}} zero{{end}}"><b>{{.Value}}</b><span>{{.Label}}</span></div>
@@ -627,6 +633,9 @@ nav .n{margin-left:2px}
 .small{font-size:12px}
 .muted{color:var(--muted)}
 .line{display:block}
+.problems{margin-top:22px;padding:4px 16px 8px;background:var(--hi-bg);color:var(--hi-fg);border-radius:8px}
+.problems h2{margin:10px 0 6px;font-size:16px}
+.problems ul{margin:0 0 6px;padding-left:20px}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-top:22px}
 .tile{display:block;padding:12px 14px;background:var(--panel);border:1px solid var(--line);border-radius:8px;color:inherit}
 a.tile:hover{border-color:var(--accent);text-decoration:none}

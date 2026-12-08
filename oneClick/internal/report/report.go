@@ -95,6 +95,10 @@ type Data struct {
 	Sections  []Section
 	Stats     []StatRow
 	Diff      *Diff // nil when there is no previous run
+	// Problems are what makes the results incomplete (a tool's output
+	// that could not be merged, say), with what to do about it. Shown
+	// first.
+	Problems []string
 }
 
 // WriteInventory writes hosts as an indented JSON array to jsonPath and as

@@ -324,6 +324,11 @@ func (p *pipeline) modeString() string {
 // the HTML report and the summary, sends the notification and returns the
 // exit code of the run.
 func (p *pipeline) stageReport() int {
+	// Last check that every tool output reached the results.
+	p.retryMerges()
+	p.reconcileOutputs(true)
+	problems := p.problemList()
+
 	statsDir := filepath.Join(p.out, "stats")
 	statsTxt, statsJSON := p.path("source_stats.txt"), p.path("source_stats.json")
 	step("Results per source / method")
@@ -362,6 +367,7 @@ func (p *pipeline) stageReport() int {
 		Hosts:     hosts,
 		Sections:  p.sections(),
 		Diff:      diff,
+		Problems:  problems,
 	}
 	for _, r := range rows {
 		if r.tile {
@@ -389,6 +395,13 @@ func (p *pipeline) stageReport() int {
 	fmt.Fprintf(&b, "%-22s %s\n", "mode:", p.modeString())
 	fmt.Fprintf(&b, "%-22s %s\n", "generated:", time.Now().UTC().Format(time.RFC3339))
 	fmt.Fprintf(&b, "%-22s %s\n", "duration:", time.Since(p.started).Round(time.Second))
+	if len(problems) > 0 {
+		b.WriteString("\nPROBLEMS -- the results below are incomplete:\n")
+		for _, pr := range problems {
+			fmt.Fprintf(&b, "  - %s\n", pr)
+		}
+		b.WriteString("\n")
+	}
 	for _, r := range rows {
 		if r.file != "" {
 			fmt.Fprintf(&b, "%-22s %-7d (%s)\n", r.label+":", r.n, r.file)
@@ -430,6 +443,12 @@ func (p *pipeline) stageReport() int {
 	if p.sum.srcEmpty+p.sum.srcFail > 0 {
 		warn("%d source(s)/method(s) returned nothing or failed -- see %s and retest them", p.sum.srcEmpty+p.sum.srcFail, statsTxt)
 	}
+	if len(problems) > 0 {
+		fmt.Printf("\n%s[!!] The results are incomplete:%s\n", red, reset)
+		for _, pr := range problems {
+			fmt.Printf("  - %s\n", pr)
+		}
+	}
 	var failedTools []string
 	for _, name := range sortedKeys(p.toolRC) {
 		if !okRC(p.toolRC[name]) {
@@ -438,6 +457,9 @@ func (p *pipeline) stageReport() int {
 	}
 	if len(failedTools) > 0 {
 		warn("%s reported errors, check %s for details; \"oneclick -resume %s\" runs the unfinished stages again", strings.Join(failedTools, ", "), p.logPath, p.out)
+		return 2
+	}
+	if len(problems) > 0 {
 		return 2
 	}
 	return 0
@@ -471,6 +493,8 @@ func (p *pipeline) summaryRows() []summaryRow {
 		{"403 (generic block)", s.forbiddenGeneric, "403_generic.txt", false},
 		{"URLs", count("urls.txt"), "urls.txt", true},
 		{"JS files", count("js_urls.txt"), "js_urls.txt", true},
+		{"  analyzed", countNonEmptyLines(p.statePath("js_ok.txt")), "", false},
+		{"  not analyzed (yet)", count("js_not_analyzed.txt"), "js_not_analyzed.txt", false},
 		{"secrets", len(s.js.Secrets), "secrets.json", true},
 		{"JS endpoints", len(s.js.Endpoints), "js_endpoints.txt", false},
 		{"source-map files", len(s.js.SourceFiles), "js_source_files.txt", false},

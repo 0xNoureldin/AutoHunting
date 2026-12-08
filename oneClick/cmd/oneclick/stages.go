@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/url"
 	"os"
@@ -22,6 +24,9 @@ import (
 // run executes the whole pipeline and returns the process exit code.
 func (p *pipeline) run() int {
 	p.loadState()
+	// Whatever an earlier run found but could not merge reaches the
+	// results before any stage uses them.
+	p.reconcileOutputs(false)
 	steps := []func(){
 		p.stageSubdomains,
 		p.stageRanges,
@@ -41,6 +46,7 @@ func (p *pipeline) run() int {
 		if p.interrupted() {
 			return 130
 		}
+		p.retryMerges()
 		s()
 		if !p.interrupted() {
 			p.refreshCategories()
@@ -78,7 +84,8 @@ func (p *pipeline) stageSubdomains() {
 		}
 		// SubEnum writes to its own file, which is then merged: a re-run
 		// after a failure must never wipe hosts later stages added.
-		outFile := p.statePath("subenum_out.txt")
+		outFile := p.outputFile("subenum_out.txt")
+		_ = os.Remove(outFile)   // merged already (see outputFile)
 		_ = os.Remove(statsFile) // never report an earlier run's counts as this one's
 		args := []string{"-i", inputPath, "-o", outFile, "-c", strconv.Itoa(conc), "-timeout", strconv.Itoa(p.cfg.Timeout), "-stats", statsFile}
 		if p.cfg.Active {
@@ -98,14 +105,12 @@ func (p *pipeline) stageSubdomains() {
 		rc = p.tools.run("subenum", args)
 		p.toolRC["SubEnum"] = rc
 		touchFile(outFile)
-		if err := mergeSanitizedHostsInScope(outFile, subsPath, p.roots); err != nil {
-			fail("Could not merge subdomain results: %v", err)
+		if added, err := p.mergeOutput(toolOutput{mergeHosts, outFile, subsPath}); err == nil {
+			logf("SubEnum returned %d host(s), %d of them new -> %s", countNonEmptyLines(outFile), added, subsPath)
 		}
 		// Always seed the list with the targets themselves, so later stages
 		// have something to work on even if enumeration found nothing.
-		if err := mergeSanitizedHostsInScope(inputPath, subsPath, p.roots); err != nil {
-			fail("Could not merge subdomain results: %v", err)
-		}
+		_, _ = p.mergeOutput(toolOutput{mergeHosts, inputPath, subsPath})
 		if okRC(rc) {
 			p.done(func(c *completedPhases) { c.Subdomains = true })
 		}
@@ -568,7 +573,7 @@ func (p *pipeline) stageURLs() {
 		ok("Already completed (resumed), skipping")
 	} else {
 		seeds := p.liveURLs()
-		rc = p.runURLEnum(seeds, p.path("subdomains.txt"), statsFile, true)
+		rc = p.runURLEnum(seeds, p.path("subdomains.txt"), statsFile, "urlenum_out.txt", true)
 		if okRC(rc) {
 			p.done(func(c *completedPhases) { c.URLEnum = true })
 		}
@@ -588,13 +593,14 @@ func (p *pipeline) stageURLs() {
 
 // runURLEnum runs URLEnum with the given live seeds. The passive sources
 // (which work per root domain) only run when passive is set; a follow-up
-// round for newly found hosts runs the active methods alone. Results are
-// merged into urls.txt, never written over it.
-func (p *pipeline) runURLEnum(seeds []string, hostsFile, statsFile string, passive bool) int {
+// round for newly found hosts runs the active methods alone. URLEnum
+// writes to state/<outName>, which is merged into urls.txt, never written
+// over it (see merge.go).
+func (p *pipeline) runURLEnum(seeds []string, hostsFile, statsFile, outName string, passive bool) int {
 	seedsFile := p.statePath("urlenum_seeds.txt")
-	outFile := p.statePath("urlenum_out.txt")
+	outFile := p.outputFile(outName)
 	_ = writeLines(seedsFile, seeds)
-	_ = os.Remove(outFile)
+	_ = os.Remove(outFile) // merged already (see outputFile)
 	args := []string{
 		"-i", hostsFile, "-subs",
 		"-o", outFile,
@@ -623,8 +629,8 @@ func (p *pipeline) runURLEnum(seeds []string, hostsFile, statsFile string, passi
 	rc := p.tools.run("urlenum", args)
 	p.toolRC["URLEnum"] = max(p.toolRC["URLEnum"], rc)
 	touchFile(outFile)
-	if _, err := mergeLinesInto(outFile, p.path("urls.txt")); err != nil {
-		warn("Could not merge URL results: %v", err)
+	if added, err := p.mergeOutput(toolOutput{mergeURLs, outFile, p.path("urls.txt")}); err == nil {
+		logf("URLEnum returned %d URL(s), %d of them new -> %s", countNonEmptyLines(outFile), added, p.path("urls.txt"))
 	}
 	// Remember which seeds have been enumerated (a skip counts: the user
 	// chose not to wait for them).
@@ -642,7 +648,7 @@ func (p *pipeline) runURLEnum(seeds []string, hostsFile, statsFile string, passi
 func (p *pipeline) mergeIntoURLs() {
 	urlsPath := p.path("urls.txt")
 	touchFile(p.path("probe_scripts.txt"))
-	if added, err := mergeLinesInto(p.path("probe_scripts.txt"), urlsPath); err == nil && added > 0 {
+	if added, err := p.mergeOutput(toolOutput{mergeURLs, p.path("probe_scripts.txt"), urlsPath}); err == nil && added > 0 {
 		logf("added %d <script src> URL(s) from the HTTP probe to %s", added, urlsPath)
 	}
 	// Documented API endpoints without path templates are real URLs too.
@@ -656,16 +662,15 @@ func (p *pipeline) mergeIntoURLs() {
 		if len(concrete) > 0 {
 			tmp := p.statePath("api_urls.txt")
 			_ = writeLines(tmp, concrete)
-			_, _ = mergeLinesInto(tmp, urlsPath)
+			_, _ = p.mergeOutput(toolOutput{mergeURLs, tmp, urlsPath})
 		}
 	}
-	urls, _ := readLines(urlsPath)
 	hostSet := map[string]struct{}{}
-	for _, raw := range urls {
+	_ = forEachLine(urlsPath, func(raw string) {
 		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && u.Hostname() != "" {
 			hostSet[strings.ToLower(u.Hostname())] = struct{}{}
 		}
-	}
+	})
 	if added := p.addHosts(keys(hostSet)); added > 0 {
 		logf("%d host(s) seen only in URLs added to %s", added, p.path("subdomains.txt"))
 	}
@@ -762,8 +767,17 @@ func (p *pipeline) runJS() int {
 		warn("jsAnalyzer did not finish cleanly (exit code %d, see %s)", rc, p.logPath)
 	}
 	analyzed, err := mergeJSONArrays(analysisPath, partPath)
-	if err != nil && rc == 0 {
-		warn("Could not read %s: %v", partPath, err)
+	switch {
+	case err == nil:
+		delete(p.problems, "js:"+partPath)
+	case errors.Is(err, fs.ErrNotExist):
+		// jsAnalyzer was stopped before it saved anything.
+		if rc == 0 {
+			warn("jsAnalyzer wrote no results (%s is missing)", partPath)
+		}
+	default:
+		// Nothing is marked analyzed: the files are analyzed again.
+		p.problem("js:"+partPath, "Could not add jsAnalyzer's results (%s) to %s: %v. Those files are analyzed again in the next round or run", p.rel(partPath), p.rel(analysisPath), err)
 	}
 	finished := map[string]struct{}{}
 	for _, u := range analyzed {
@@ -919,11 +933,19 @@ func readSet(path string) map[string]struct{} {
 }
 
 // mergeJSONArrays appends the elements of the JSON array in src to the one
-// in dst and returns the "url" of each appended element.
+// in dst and returns the "url" of each appended element. A dst that exists
+// but cannot be parsed is an error, never silently replaced: it holds every
+// earlier analysis.
 func mergeJSONArrays(dst, src string) ([]string, error) {
 	var have, add []json.RawMessage
 	if data, err := os.ReadFile(dst); err == nil {
-		_ = json.Unmarshal(data, &have)
+		if len(strings.TrimSpace(string(data))) > 0 {
+			if err := json.Unmarshal(data, &have); err != nil {
+				return nil, fmt.Errorf("%s cannot be parsed (%v): not overwriting it", filepath.Base(dst), err)
+			}
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
 	}
 	data, err := os.ReadFile(src)
 	if err != nil {
@@ -1031,6 +1053,7 @@ func (p *pipeline) stageFollowups() {
 	start := time.Now()
 	rounds := 0
 	for round := p.st.Completed.Followups; round < p.cfg.Rounds && !p.stopping(); round++ {
+		p.retryMerges()
 		newHosts, newLive := p.hostRound(false)
 		doneSeeds := map[string]struct{}{}
 		if lines, err := readLines(p.statePath("urlenum_seeds_done.txt")); err == nil {
@@ -1060,7 +1083,7 @@ func (p *pipeline) stageFollowups() {
 			}
 			_ = writeLines(hostsFile, uniqueSorted(hosts))
 			roundStats := filepath.Join(p.out, "stats", fmt.Sprintf("urlenum_round%d.json", round+1))
-			rc = p.runURLEnum(seeds, hostsFile, roundStats, false)
+			rc = p.runURLEnum(seeds, hostsFile, roundStats, fmt.Sprintf("urlenum_round%d_out.txt", round+1), false)
 			p.mergeIntoURLs()
 			printToolStats(roundStats)
 		}

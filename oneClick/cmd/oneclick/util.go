@@ -374,20 +374,36 @@ func sanitizeName(s string) string {
 	return out
 }
 
-func readLines(path string) ([]string, error) {
+// forEachLine calls fn with every line of path, without its line ending.
+// Lines of any length are read whole: one absurdly long line (a URL with a
+// megabyte of query string, say) must never stop a file of millions of
+// lines from being read.
+func forEachLine(path string, fn func(string)) error {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer f.Close()
-
-	var lines []string
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
+	r := bufio.NewReaderSize(f, 256<<10)
+	for {
+		line, err := r.ReadString('\n')
+		if line != "" {
+			line = strings.TrimSuffix(line, "\n")
+			fn(strings.TrimSuffix(line, "\r"))
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 	}
-	return lines, scanner.Err()
+}
+
+func readLines(path string) ([]string, error) {
+	var lines []string
+	err := forEachLine(path, func(l string) { lines = append(lines, l) })
+	return lines, err
 }
 
 // writeLines replaces path with lines, atomically (see writeAtomic).
@@ -402,32 +418,135 @@ func writeLines(path string, lines []string) error {
 	})
 }
 
+// countNonEmptyLines counts the lines of path that are not blank (0 when
+// the file does not exist). The file is streamed, not loaded.
 func countNonEmptyLines(path string) int {
-	lines, err := readLines(path)
-	if err != nil {
-		return 0
-	}
 	count := 0
-	for _, l := range lines {
+	_ = forEachLine(path, func(l string) {
 		if strings.TrimSpace(l) != "" {
 			count++
 		}
-	}
+	})
 	return count
 }
 
-// mergeLinesInto appends to dst every non-empty line of src it doesn't
+// mergeLinesInto adds to dst every non-empty line of src it doesn't
 // already contain, keeping dst sorted, and returns how many were added.
+//
+// dst can be very large (urls.txt holds millions of URLs) and is merged
+// into many times, mostly with a few lines or none: it is streamed, never
+// loaded, and only rewritten when something is new. Only src's lines are
+// held in memory. A dst that is not sorted (edited by hand, say) is merged
+// in memory instead.
 func mergeLinesInto(src, dst string) (int, error) {
 	add, err := readLines(src)
 	if err != nil {
 		return 0, err
 	}
+	seen := make(map[string]struct{}, len(add))
+	var fresh []string
+	for _, l := range add {
+		if l = strings.TrimSpace(l); l != "" {
+			if _, dup := seen[l]; !dup {
+				seen[l] = struct{}{}
+				fresh = append(fresh, l)
+			}
+		}
+	}
+	seen, add = nil, nil
+	if len(fresh) == 0 {
+		return 0, nil
+	}
+	sort.Strings(fresh)
+
+	missing, sorted, err := missingFromSorted(dst, fresh)
+	if err != nil {
+		return 0, err
+	}
+	if !sorted {
+		return mergeLinesInMemory(fresh, dst)
+	}
+	if len(missing) == 0 {
+		return 0, nil
+	}
+	err = writeAtomic(dst, func(w io.Writer) error {
+		var werr error
+		write := func(l string) {
+			if werr == nil {
+				_, werr = io.WriteString(w, l+"\n")
+			}
+		}
+		i, last := 0, ""
+		ferr := forEachLine(dst, func(l string) {
+			if l = strings.TrimSpace(l); l == "" || l == last {
+				return
+			}
+			for i < len(missing) && missing[i] < l {
+				write(missing[i])
+				i++
+			}
+			write(l)
+			last = l
+		})
+		if ferr != nil && !os.IsNotExist(ferr) {
+			return ferr
+		}
+		for ; i < len(missing); i++ {
+			write(missing[i])
+		}
+		return werr
+	})
+	if err != nil {
+		return 0, err
+	}
+	return len(missing), nil
+}
+
+// missingFromSorted returns the lines of fresh (sorted, unique) that the
+// sorted file dst lacks, in one pass over dst. sorted is false when dst
+// turns out not to be sorted; a missing dst lacks everything.
+func missingFromSorted(dst string, fresh []string) (missing []string, sorted bool, err error) {
+	i, prev := 0, ""
+	sorted = true
+	err = forEachLine(dst, func(l string) {
+		if !sorted {
+			return
+		}
+		if l = strings.TrimSpace(l); l == "" {
+			return
+		}
+		if l < prev {
+			sorted = false
+			return
+		}
+		prev = l
+		for i < len(fresh) && fresh[i] < l {
+			missing = append(missing, fresh[i])
+			i++
+		}
+		if i < len(fresh) && fresh[i] == l {
+			i++
+		}
+	})
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return nil, false, err
+		}
+		return fresh, true, nil
+	}
+	if !sorted {
+		return nil, false, nil
+	}
+	return append(missing, fresh[i:]...), true, nil
+}
+
+// mergeLinesInMemory is mergeLinesInto for a dst that is not sorted.
+func mergeLinesInMemory(fresh []string, dst string) (int, error) {
 	have, err := readLines(dst)
 	if err != nil && !os.IsNotExist(err) {
 		return 0, err
 	}
-	set := make(map[string]struct{}, len(have))
+	set := make(map[string]struct{}, len(have)+len(fresh))
 	var out []string
 	for _, l := range have {
 		if l = strings.TrimSpace(l); l != "" {
@@ -438,20 +557,18 @@ func mergeLinesInto(src, dst string) (int, error) {
 		}
 	}
 	added := 0
-	for _, l := range add {
-		if l = strings.TrimSpace(l); l != "" {
-			if _, ok := set[l]; !ok {
-				set[l] = struct{}{}
-				out = append(out, l)
-				added++
-			}
+	for _, l := range fresh {
+		if _, ok := set[l]; !ok {
+			set[l] = struct{}{}
+			out = append(out, l)
+			added++
 		}
 	}
-	if added == 0 {
-		return 0, nil
-	}
 	sort.Strings(out)
-	return added, writeLines(dst, out)
+	if err := writeLines(dst, out); err != nil {
+		return 0, err
+	}
+	return added, nil
 }
 
 func touchFile(path string) {
