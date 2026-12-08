@@ -110,7 +110,8 @@ func parseFlags(args []string) (*options, error) {
 	integer(&c.Timeout, 60, "t", "timeout")
 	integer(&c.URLTimeout, 60, "ut", "url-timeout")
 	str(&c.MaxStageTime, "6h", "max-stage-time")
-	integer(&c.MaxJS, defaultMaxJS, "max-js")
+	integer(&c.MaxJS, 0, "max-js")
+	integer(&c.JSVersions, 0, "js-versions")
 	boolean(&c.JSAll, "js-all")
 	fs.Float64Var(&c.Rate, "rate", 0, "")
 	fs.Var(&headers, "H", "")
@@ -144,6 +145,8 @@ func parseFlags(args []string) (*options, error) {
 			c.TimeoutSet = true
 		case "ut", "url-timeout":
 			c.URLTimeoutSet = true
+		case "max-js":
+			c.MaxJSSet = true
 		}
 	})
 	return o, nil
@@ -770,12 +773,17 @@ Performance and output:
                              -active or -fuzz-urls)
   -max-stage-time <dur>      Stop a tool that runs longer than this and continue with what
                              it found (default 6h; 0 = no limit)
-  -max-js <n>                Analyze at most n JS files per run (default 20000; -1 = no
-                             limit). Versions of the same file (another build hash, cache
-                             buster, store id or query) are grouped and 2 per file are
-                             analyzed, the ones on live pages first; the rest is listed in
-                             js_not_analyzed.txt.
-  -js-all                    Analyze every JS URL: no grouping, no cap (slow on big targets)
+  -max-js <n>                Analyze at most n JS files per run (default: every file). The
+                             rest is listed in js_not_analyzed.txt and analyzed next run.
+  -js-versions <n>           Analyze at most n versions of each file: the same path with
+                             another build hash, cache buster, store id or query (default:
+                             every version)
+  -js-all                    Ignore -max-js and -js-versions
+                             By default every JS file is analyzed, in this order: scripts on
+                             live pages, files on live hosts, files known only from archives;
+                             every file's first version before any file's second. To stop
+                             early, skip the stage (s + Enter): the rest is analyzed in the
+                             next round or on -resume.
   -resolvers <ip[,ip..]>     DNS servers to use instead of the system's
   -lv, -live                 Stream the tools' output to the terminal as well as the log
   -qs, -quiet-stages         With -live: only stage banners and summaries

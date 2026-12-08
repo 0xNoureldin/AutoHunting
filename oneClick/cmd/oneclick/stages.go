@@ -724,15 +724,12 @@ func (p *pipeline) runJS() int {
 		return 0
 	}
 
-	perTemplate, maxFiles := jsPerTemplate, maxJSFiles(p.cfg.MaxJS)
-	if p.cfg.JSAll {
-		perTemplate, maxFiles = 0, 0
-	}
+	perTemplate, maxFiles := jsLimits(p.cfg)
 	sel := selectJS(todo, templateCounts(sortedKeys(okSet)), p.jsRank(), perTemplate, maxFiles)
 	defer p.writeJSLeftovers(all, okSet)
 	if len(sel.Duplicates)+len(sel.OverCap) > 0 {
-		logf("%d JS URL(s) not analyzed yet: analyzing %d -- %d are more versions of files already chosen (same path, another hash/version/query), %d are over the cap of %d per run (-max-js; -js-all analyzes everything); they are listed in %s",
-			len(todo), len(sel.Analyze), len(sel.Duplicates), len(sel.OverCap), maxFiles, p.path("js_not_analyzed.txt"))
+		logf("%d JS URL(s) not analyzed yet: analyzing %d -- %d are versions over -js-versions %d, %d are over -max-js %d; they are listed in %s",
+			len(todo), len(sel.Analyze), len(sel.Duplicates), perTemplate, len(sel.OverCap), maxFiles, p.path("js_not_analyzed.txt"))
 	}
 	if len(sel.Analyze) == 0 {
 		return 0
@@ -752,8 +749,10 @@ func (p *pipeline) runJS() int {
 		// A per-request timeout: the pipeline's "deep" timeout is a budget
 		// for whole stages, far too long to wait on one script.
 		"-timeout", strconv.Itoa(min(p.cfg.Timeout, 30)),
+		// Every file that is gone from the live site gets its archive
+		// lookup: no budget (one used to drop the files over it for good
+		// after two runs).
 		"-archive", "-sourcemaps",
-		"-archive-max", strconv.Itoa(jsArchiveBudget),
 	}
 	if p.cfg.VerifySecrets {
 		args = append(args, "-verify")
@@ -831,10 +830,6 @@ func (p *pipeline) runJS() int {
 	}
 	return len(sel.Analyze)
 }
-
-// jsArchiveBudget caps the archive lookups of one jsAnalyzer run: the
-// archive is asked at most once a second, so this is about an hour.
-const jsArchiveBudget = 3600
 
 // jsRank orders JS URLs for selectJS: a script the HTTP probe saw on a
 // live page first, then any file on a live host, then the rest (known only

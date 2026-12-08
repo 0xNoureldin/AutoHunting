@@ -7,36 +7,36 @@ import (
 	"strings"
 )
 
-// Choosing which JS files to analyze.
+// Choosing the order in which JS files are analyzed.
 //
-// Archives list every version of every file a site ever served. A big
-// site's history easily holds a million JS URLs that are a few thousand
-// files in many versions: the same path with a different build hash,
-// cache-buster, store id or query string. Analyzing each version costs a
-// request (and, for the many dead ones, a slow archive lookup) and finds
-// the same things again. So the JS URLs are grouped by template -- the
-// URL with its query dropped and its variable path tokens replaced -- and
-// only a few of each group are analyzed, the most promising first; the
-// total per run is capped as well (-max-js; -js-all turns all of this
-// off). What is left out is listed in js_not_analyzed.txt.
+// Every JS file is analyzed: there is no cap unless the user sets one
+// (-max-js, -js-versions); a user who wants to stop early skips the stage
+// (s + Enter) and the rest is analyzed in the next round or -resume. The
+// order makes such a stop cost as little as possible:
+//
+//   - scripts the probe saw on a live page first, then files on live
+//     hosts, then files known only from archives (often long gone);
+//   - archives list every version of every file a site ever served: the
+//     same path with another build hash, cache buster, store id or query.
+//     JS URLs are grouped by template -- the URL with its query dropped
+//     and its variable path tokens replaced -- and every file's first
+//     version comes before any file's second one, and versions of files
+//     analyzed in earlier runs come last.
+//
+// What a cap leaves out is listed in js_not_analyzed.txt.
 
-const (
-	// jsPerTemplate is how many versions of one file are analyzed.
-	jsPerTemplate = 2
-	// defaultMaxJS caps the JS files analyzed in one jsAnalyzer run.
-	defaultMaxJS = 20000
-)
-
-// maxJSFiles is the effective -max-js value: 0 (not set, or a run from an
-// older version) is the default, a negative value means no cap.
-func maxJSFiles(v int) int {
-	switch {
-	case v == 0:
-		return defaultMaxJS
-	case v < 0:
-		return 0
+// jsLimits returns how many versions of one file (perTemplate) and how
+// many files in all (maxFiles) one run analyzes; 0 is no limit, which is
+// the default. -max-js counts only when the user gave it: runs from older
+// versions stored a default cap the user never chose.
+func jsLimits(c runConfig) (perTemplate, maxFiles int) {
+	if c.JSAll {
+		return 0, 0
 	}
-	return v
+	if c.MaxJSSet && c.MaxJS > 0 {
+		maxFiles = c.MaxJS
+	}
+	return max(c.JSVersions, 0), maxFiles
 }
 
 var (
@@ -144,10 +144,7 @@ func selectJS(todo []string, seen map[string]int, rank func(string) int, perTemp
 	groups := map[string][]cand{}
 	var tplOrder []string
 	for _, u := range todo {
-		t := u
-		if perTemplate > 0 {
-			t = jsTemplate(u)
-		}
+		t := jsTemplate(u)
 		if _, ok := groups[t]; !ok {
 			tplOrder = append(tplOrder, t)
 		}
@@ -179,7 +176,9 @@ func selectJS(todo []string, seen map[string]int, rank func(string) int, perTemp
 		}
 		for i, c := range g {
 			if i < room {
-				c.order = i
+				// Versions of a file analyzed before come after the
+				// first version of a new one.
+				c.order = seen[t] + i
 				picked = append(picked, c)
 			} else {
 				sel.Duplicates = append(sel.Duplicates, c.url)

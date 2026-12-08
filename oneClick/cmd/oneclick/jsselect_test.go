@@ -81,11 +81,56 @@ func TestSelectJS(t *testing.T) {
 	}
 }
 
-func TestMaxJSFiles(t *testing.T) {
-	for in, want := range map[int]int{0: defaultMaxJS, -1: 0, 500: 500} {
-		if got := maxJSFiles(in); got != want {
-			t.Errorf("maxJSFiles(%d) = %d, want %d", in, got, want)
+// By default nothing is left out: no cap, every version. A cap counts
+// only when the user gave -max-js (older runs stored 20000 as a default).
+func TestJSLimits(t *testing.T) {
+	for _, c := range []struct {
+		cfg              runConfig
+		perTemplate, max int
+	}{
+		{runConfig{}, 0, 0},
+		{runConfig{MaxJS: 20000}, 0, 0}, // a run from an older version
+		{runConfig{MaxJS: 500, MaxJSSet: true}, 0, 500},
+		{runConfig{MaxJS: -1, MaxJSSet: true}, 0, 0},
+		{runConfig{JSVersions: 2}, 2, 0},
+		{runConfig{MaxJS: 500, MaxJSSet: true, JSVersions: 2, JSAll: true}, 0, 0},
+	} {
+		if pt, m := jsLimits(c.cfg); pt != c.perTemplate || m != c.max {
+			t.Errorf("jsLimits(%+v) = %d, %d; want %d, %d", c.cfg, pt, m, c.perTemplate, c.max)
 		}
+	}
+}
+
+// Without limits every URL is analyzed, ordered so that stopping early
+// costs least: live pages first, every file's first version before any
+// file's second, versions of files analyzed before last.
+func TestSelectJSAnalyzesEverythingInOrder(t *testing.T) {
+	todo := []string{
+		"https://www.example.com/a.js?v=2",
+		"https://www.example.com/a.js",
+		"https://www.example.com/b.js?v=2",
+		"https://www.example.com/b.js",
+		"https://www.example.com/old.js",
+		"https://www.example.com/live.js",
+	}
+	rank := func(u string) int {
+		if strings.HasSuffix(u, "/live.js") {
+			return 0
+		}
+		return 1
+	}
+	seen := map[string]int{jsTemplate("https://www.example.com/old.js"): 1}
+	sel := selectJS(todo, seen, rank, 0, 0)
+	want := []string{
+		"https://www.example.com/live.js",
+		"https://www.example.com/a.js",
+		"https://www.example.com/b.js",
+		"https://www.example.com/a.js?v=2",
+		"https://www.example.com/b.js?v=2",
+		"https://www.example.com/old.js",
+	}
+	if !slices.Equal(sel.Analyze, want) || len(sel.Duplicates)+len(sel.OverCap) != 0 {
+		t.Errorf("analyze %v (left out %v %v), want %v", sel.Analyze, sel.Duplicates, sel.OverCap, want)
 	}
 }
 
@@ -111,7 +156,8 @@ case "$u" in
 esac
 done < "$in"; printf ']'; } > "$out"
 `)
-	p := testPipeline(t, out, runConfig{Domain: "example.test", Concurrency: 2, Timeout: 2}, "127.0.0.1:1")
+	// -js-versions 2: the third version of app.js is set aside.
+	p := testPipeline(t, out, runConfig{Domain: "example.test", Concurrency: 2, Timeout: 2, JSVersions: 2}, "127.0.0.1:1")
 	p.loadState()
 	t.Setenv("JS_FAILED", p.statePath("js_failed_part.txt"))
 	urls := []string{

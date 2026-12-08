@@ -245,3 +245,15 @@ func TestMergeRunsAddsUpOneLinePerSource(t *testing.T) {
 		t.Error("mergeRuns changed its input")
 	}
 }
+
+// JS analysis has no cap unless -max-js is given.
+func TestFlagsJSLimits(t *testing.T) {
+	o := mustParse(t, "-d", "example.com")
+	if pt, m := jsLimits(o.cfg); pt != 0 || m != 0 {
+		t.Errorf("default: %d versions, %d files; want no limits", pt, m)
+	}
+	o = mustParse(t, "-d", "example.com", "-max-js", "300", "-js-versions", "3")
+	if pt, m := jsLimits(o.cfg); pt != 3 || m != 300 {
+		t.Errorf("-max-js 300 -js-versions 3: %d versions, %d files", pt, m)
+	}
+}

@@ -55,8 +55,10 @@ type runConfig struct {
 	Resolvers       string `json:"resolvers,omitempty"`
 	MaxStageTime    string `json:"maxStageTime,omitempty"`
 	// JS analysis volume (0 = the default cap, negative = no cap).
-	MaxJS int  `json:"maxJS,omitempty"`
-	JSAll bool `json:"jsAll,omitempty"`
+	MaxJS      int  `json:"maxJS,omitempty"`
+	MaxJSSet   bool `json:"maxJSSet,omitempty"` // -max-js was given (older runs stored a default)
+	JSVersions int  `json:"jsVersions,omitempty"`
+	JSAll      bool `json:"jsAll,omitempty"`
 
 	// Target etiquette (applied to every request sent to the target).
 	Rate        float64 `json:"rate,omitempty"`
