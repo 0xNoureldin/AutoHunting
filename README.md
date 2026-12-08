@@ -168,6 +168,11 @@ limit, extra headers, proxy, exclusions), every source reports how many results 
 and the result is an HTML report plus a JSON inventory. `oneclick -d example.com -full` runs
 everything. See [Module Usage Details](#-module-usage-details) below.
 
+**How it all fits together:** the flow poster shows every stage, what each needs and gives,
+the follow-up loop, and which stage depends on which (click to open full size).
+
+[![oneClick flow poster](docs/poster/oneclick-flow.png)](docs/poster/oneclick-flow.png)
+
 ---
 
 ## ⚙️ Installation
@@ -376,7 +381,8 @@ certificate verification on and never receive the target headers.
 ### oneClick (one command recon pipeline)
 Runs the whole recon process with a single command, builds every stage on what the previous
 ones learned, and reports how many results every source and method produced, so a silently
-broken source can't go unnoticed.
+broken source can't go unnoticed. The [flow poster](docs/poster/oneclick-flow.png) shows the
+stages and their dependencies on one page ([HTML version](docs/poster/oneclick-flow.html)).
 
 **One click, nothing missed:**
 ```bash
