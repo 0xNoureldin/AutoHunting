@@ -42,6 +42,11 @@ var toolDirs = map[string]string{
 // (the same code timeout(1) uses).
 const exitTimeout = 124
 
+// stopGrace is how long a stopped tool (Ctrl+C, a skipped stage, the
+// watchdog) gets to write what it has found before it is killed. URLEnum
+// may have hundreds of MB of URLs and their metadata to write.
+const stopGrace = 90 * time.Second
+
 type toolRunner struct {
 	repoRoot string
 	binDir   string
@@ -50,6 +55,9 @@ type toolRunner struct {
 	live     bool
 	maxTime  time.Duration
 	ctx      context.Context
+	// stageCtx, when set, returns the running stage's context: a tool run
+	// stops when its stage is skipped, not only when the run is cancelled.
+	stageCtx func() context.Context
 
 	mu    sync.Mutex
 	built map[string]string
@@ -143,6 +151,9 @@ func (t *toolRunner) execute(name, bin, dir string, args []string, extraEnv ...s
 	fmt.Fprintf(t.log, "\n--- %s %s ---\n", name, strings.Join(args, " "))
 
 	ctx := t.ctx
+	if t.stageCtx != nil {
+		ctx = t.stageCtx()
+	}
 	var cancel context.CancelFunc = func() {}
 	if t.maxTime > 0 {
 		ctx, cancel = context.WithTimeout(ctx, t.maxTime)
@@ -158,7 +169,7 @@ func (t *toolRunner) execute(name, bin, dir string, args []string, extraEnv ...s
 	}
 	cmd.Stdout, cmd.Stderr = out, out
 	setProcGroup(cmd)
-	cmd.WaitDelay = 10 * time.Second
+	cmd.WaitDelay = stopGrace
 
 	start := time.Now()
 	err := cmd.Run()
@@ -169,6 +180,9 @@ func (t *toolRunner) execute(name, bin, dir string, args []string, extraEnv ...s
 		f.Flush()
 	}
 	switch {
+	case errors.Is(context.Cause(ctx), errSkipped):
+		fmt.Fprintf(t.log, "%s stopped after %s: the stage was skipped\n", name, time.Since(start).Round(time.Second))
+		return exitSkipped
 	case err == nil:
 		return 0
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):

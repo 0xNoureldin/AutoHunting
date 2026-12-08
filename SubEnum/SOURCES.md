@@ -30,6 +30,8 @@ curl -X GET "https://www.abuseipdb.com/check/example.com" \
 **Response Type:** HTML  
 **Parsing Method:** Regex extraction from HTML content
 
+**Note:** only queried for registrable domains (`example.com`, `example.co.uk`). Asked for a subdomain (as recursion does) the page lists the parent domain's names, which used to come back as fake `<name>.<subdomain>` results; such queries are now skipped.
+
 **Documentation:** https://www.abuseipdb.com/
 
 ---
@@ -281,6 +283,8 @@ curl -X GET "https://www.shodan.io/domain/example.com"
 
 **Response Type:** HTML  
 **Parsing Method:** HTML parsing using golang.org/x/net/html. Extracts subdomains from `<ul id="subdomains">` list items.
+
+**Note:** only queried for registrable domains, for the same reason as abuseipdb: for a subdomain the page shows the parent domain's names.
 
 **Documentation:** https://www.shodan.io/
 

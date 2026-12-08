@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 )
 
 // stateFileName is the name of the resume checkpoint file written into
@@ -52,6 +54,9 @@ type runConfig struct {
 	MaxRangeIPs     int    `json:"maxRangeIPs,omitempty"`
 	Resolvers       string `json:"resolvers,omitempty"`
 	MaxStageTime    string `json:"maxStageTime,omitempty"`
+	// JS analysis volume (0 = the default cap, negative = no cap).
+	MaxJS int  `json:"maxJS,omitempty"`
+	JSAll bool `json:"jsAll,omitempty"`
 
 	// Target etiquette (applied to every request sent to the target).
 	Rate        float64 `json:"rate,omitempty"`
@@ -100,7 +105,13 @@ type runState struct {
 	Version   int             `json:"version"`
 	Config    runConfig       `json:"config"`
 	Completed completedPhases `json:"completed"`
-	path      string          // where this state lives; not persisted
+	// Skipped lists the stages the user skipped (see skip.go). They count
+	// as done; a few stages also behave differently in later rounds (the
+	// full port scan is not started again, for one).
+	Skipped []string `json:"skipped,omitempty"`
+
+	path string     // where this state lives; not persisted
+	mu   sync.Mutex // the skip watcher saves from its own goroutine
 }
 
 func newRunState(outputDir string, cfg runConfig) *runState {
@@ -131,17 +142,51 @@ func loadRunState(outputDir string) (*runState, error) {
 
 // save persists the current state, overwriting any previous save.
 func (s *runState) save() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveLocked()
+}
+
+func (s *runState) saveLocked() error {
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.path, data, 0o644)
+	return writeFileAtomic(s.path, data)
 }
 
 // markDone applies update to the completed-phases record and immediately
 // persists it, so progress survives an interruption right after this
 // phase finishes rather than only being saved at the very end of the run.
 func (s *runState) markDone(update func(*completedPhases)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	update(&s.Completed)
-	return s.save()
+	return s.saveLocked()
+}
+
+// addSkipped records that the user skipped the stage key.
+func (s *runState) addSkipped(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if slices.Contains(s.Skipped, key) {
+		return nil
+	}
+	s.Skipped = append(s.Skipped, key)
+	return s.saveLocked()
+}
+
+// wasSkipped reports whether the user skipped the stage key, in this run
+// or before it was resumed.
+func (s *runState) wasSkipped(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Contains(s.Skipped, key)
+}
+
+// skippedStages returns a copy of the skipped stage keys.
+func (s *runState) skippedStages() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.Skipped)
 }

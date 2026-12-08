@@ -91,6 +91,37 @@ var takeoverServices = []takeoverService{
 	{Name: "Tilda", CNAMEs: []string{"tilda.ws"}, Fingerprints: []string{"Please renew your subscription"}},
 }
 
+// notClaimable are CNAME targets a dangling record cannot be taken over
+// through: the provider generates the target name for each account or app
+// (nobody can choose it again: SendGrid's u123.wl45.sendgrid.net, Heroku's
+// random-words-xyz.herokudns.com, Marketo's 123-abc-456.mktoweb.com), or
+// only the zone's owner can attach it (Cloudflare's partial setup). A
+// dangling CNAME to one of them is stale DNS to clean up, listed in
+// dangling_cnames.txt -- not a takeover lead.
+var notClaimable = []struct{ suffix, why string }{
+	{"sendgrid.net", "SendGrid generates its branding targets per account"},
+	{"herokudns.com", "Heroku generates a random DNS target per custom domain"},
+	{"herokussl.com", "Heroku generates a random DNS target per custom domain"},
+	{"mktoweb.com", "Marketo landing-page targets belong to the Marketo instance"},
+	{"mktossl.com", "Marketo landing-page targets belong to the Marketo instance"},
+	{"cdn.cloudflare.net", "a Cloudflare partial-setup target only the zone's owner can attach (verified by TXT record)"},
+	{"akamaiedge.net", "Akamai generates edge names per property"},
+	{"edgekey.net", "Akamai generates edge names per property"},
+	{"edgesuite.net", "Akamai generates edge names per property"},
+}
+
+// notClaimableReason says why a dangling CNAME to target cannot be taken
+// over ("" when it may be).
+func notClaimableReason(target string) string {
+	t := strings.TrimSuffix(strings.ToLower(target), ".")
+	for _, n := range notClaimable {
+		if t == n.suffix || strings.HasSuffix(t, "."+n.suffix) {
+			return n.why
+		}
+	}
+	return ""
+}
+
 // genericFingerprints are unclaimed-page messages too common to mean
 // anything on a host that has no CNAME to the service.
 var genericFingerprints = set(
@@ -202,7 +233,7 @@ func loadTakeoverFingerprints(cacheDir string) (int, error) {
 			default:
 				data = body
 				if err := os.MkdirAll(cacheDir, 0o755); err == nil {
-					_ = os.WriteFile(path, body, 0o644)
+					_ = writeFileAtomic(path, body)
 				}
 			}
 		}
@@ -387,7 +418,9 @@ func checkTakeovers(in takeoverInput, concurrency int) (candidates, dangling []s
 				}
 				dang := fmt.Sprintf("%s  [CNAME target NXDOMAIN, %s]", arrow, svcName)
 				var cand string
-				switch {
+				switch why := notClaimableReason(dead); {
+				case why != "":
+					dang = fmt.Sprintf("%s  [CNAME target NXDOMAIN, not claimable: %s]", arrow, why)
 				case svc != nil && svc.NXDOMAIN:
 					cand = fmt.Sprintf("[HIGH] %s  (%s: dangling CNAME, target can be registered)", arrow, svc.Name)
 				case domainUnregistered(r, dead):

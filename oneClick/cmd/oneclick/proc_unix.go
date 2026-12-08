@@ -4,8 +4,14 @@ package main
 
 import (
 	"os/exec"
+	"os/signal"
 	"syscall"
 )
+
+// ignoreBackgroundRead lets a run started in the background (cmd &) try to
+// read the terminal without being stopped by SIGTTIN: the read fails
+// instead, and works once the run is brought to the foreground.
+func ignoreBackgroundRead() { signal.Ignore(syscall.SIGTTIN) }
 
 // setProcGroup runs cmd in its own process group and makes cancellation
 // signal the whole group, so a tool's own children (a headless browser)

@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 func listenLocal(t *testing.T) int {
@@ -102,5 +104,40 @@ func TestPortScanStatus(t *testing.T) {
 	}
 	if ports, _ := portScanPorts(true, ""); len(ports) != 65535 {
 		t.Errorf("all ports = %d", len(ports))
+	}
+}
+
+func TestNetworkFakesConnects(t *testing.T) {
+	orig := selfTestDial
+	t.Cleanup(func() { selfTestDial = orig })
+
+	selfTestDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return nil, errors.New("connection refused")
+	}
+	if fake, _ := networkFakesConnects(context.Background(), time.Second); fake {
+		t.Error("a normal network reported as faking connects")
+	}
+	selfTestDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == fakeConnectProbes[1] {
+			c1, c2 := net.Pipe()
+			c2.Close()
+			return c1, nil
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if fake, addr := networkFakesConnects(context.Background(), time.Second); !fake || addr != fakeConnectProbes[1] {
+		t.Errorf("fake = %v (%s); want true for %s", fake, addr, fakeConnectProbes[1])
+	}
+}
+
+func TestSweepLooksLikeTarpit(t *testing.T) {
+	for _, c := range []struct {
+		found, swept int
+		want         bool
+	}{{29, 29, true}, {20, 29, true}, {5, 29, false}, {2, 2, false}, {4, 4, false}} {
+		if got := sweepLooksLikeTarpit(c.found, c.swept); got != c.want {
+			t.Errorf("%d of %d: %v, want %v", c.found, c.swept, got, c.want)
+		}
 	}
 }

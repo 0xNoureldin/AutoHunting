@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -84,10 +85,7 @@ func (s *Scanner) fetch(ctx context.Context, rawURL string, limit int64) (*fetch
 	}
 	af, aerr := s.archive.fetch(ctx, rawURL, limit)
 	if aerr != nil {
-		if errors.Is(aerr, errArchiveDisabled) {
-			return nil, "", err
-		}
-		return nil, "", fmt.Errorf("%v; %v", err, aerr)
+		return nil, "", &fetchError{Live: err, Archive: aerr}
 	}
 	af.URL = rawURL // relative references resolve against the original URL
 	return af, SourceArchive, nil
@@ -223,6 +221,7 @@ type progress struct {
 	results   []ScanResult
 	ok        []bool
 	errs      []error
+	failed    []failedURL
 	completed int
 	dirty     bool // results not yet written
 
@@ -238,8 +237,9 @@ func newProgress(total int, opts AnalyzeOptions) *progress {
 	return &progress{opts: opts, every: every, total: total, results: make([]ScanResult, total), ok: make([]bool, total)}
 }
 
-// snapshot returns the successful results so far, in input order.
-func (p *progress) snapshot() ([]ScanResult, int) {
+// snapshot returns the successful results so far, in input order, and
+// the failures.
+func (p *progress) snapshot() ([]ScanResult, []failedURL, int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := make([]ScanResult, 0, len(p.results))
@@ -249,24 +249,31 @@ func (p *progress) snapshot() ([]ScanResult, int) {
 		}
 	}
 	p.dirty = false
-	return out, p.completed
+	return out, slices.Clone(p.failed), p.completed
 }
 
 // flush writes what is done so far (atomically: temp file + rename).
 func (p *progress) flush(final bool) error {
-	if p.opts.Output == "" {
+	if p.opts.Output == "" && p.opts.FailedOutput == "" {
 		return nil
 	}
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
-	results, completed := p.snapshot()
-	data, err := EncodeOutput(results, p.opts)
-	if err == nil {
-		err = WriteFileAtomic(p.opts.Output, data)
+	results, failed, completed := p.snapshot()
+	var err error
+	if p.opts.FailedOutput != "" {
+		err = WriteFileAtomic(p.opts.FailedOutput, encodeFailed(failed))
+	}
+	if err == nil && p.opts.Output != "" {
+		var data []byte
+		data, err = EncodeOutput(results, p.opts)
+		if err == nil {
+			err = WriteFileAtomic(p.opts.Output, data)
+		}
 	}
 	if err != nil {
 		if p.writeErr == nil {
-			logify.Errorf("Error writing %s: %v", p.opts.Output, err)
+			logify.Errorf("Error writing results: %v", err)
 		}
 		p.writeErr = err
 		return err
@@ -279,11 +286,16 @@ func (p *progress) flush(final bool) error {
 }
 
 // done records the outcome of URL i and writes partial results every
-// p.every completed URLs.
-func (p *progress) done(i int, res ScanResult, err error) {
+// p.every completed URLs. failed, when set, is a URL that could not be
+// analyzed (not one an interrupt stopped).
+func (p *progress) done(i int, res ScanResult, err error, failed *failedURL) {
 	p.mu.Lock()
 	if err != nil {
 		p.errs = append(p.errs, err)
+		if failed != nil && p.opts.FailedOutput != "" {
+			p.failed = append(p.failed, *failed)
+			p.dirty = true
+		}
 	} else {
 		p.results[i] = res
 		p.ok[i] = true
@@ -306,7 +318,7 @@ func (p *progress) isDirty() bool {
 // startTicker writes partial results every interval while there is
 // something new; the returned function stops it.
 func (p *progress) startTicker() (stop func()) {
-	if p.opts.Output == "" {
+	if p.opts.Output == "" && p.opts.FailedOutput == "" {
 		return func() {}
 	}
 	interval := p.opts.FlushInterval
@@ -379,6 +391,7 @@ dispatch:
 			defer wg.Done()
 			defer func() { <-sem }()
 			res, err := s.ScanURL(ctx, u)
+			var failed *failedURL
 			switch {
 			case err == nil:
 				logify.Infof("%s [%s]: subdomains=%d cloud=%d endpoints=%d params=%d npm=%d secrets=%d source_files=%d",
@@ -387,17 +400,18 @@ dispatch:
 			case ctx.Err() != nil:
 				err = fmt.Errorf("interrupted while scanning %s: %w", u, ctx.Err())
 			default:
+				failed = &failedURL{URL: u, Kind: FailureKind(err), Err: err.Error()}
 				logify.Errorf("Failed to scan %s: %v", u, err)
 				err = fmt.Errorf("error scanning %s: %w", u, err)
 			}
-			p.done(i, res, err)
+			p.done(i, res, err, failed)
 		}(i, u)
 	}
 	wg.Wait()
 	stopTicker()
 
-	final, _ := p.snapshot()
-	if s.opts.Output != "" {
+	final, _, _ := p.snapshot()
+	if s.opts.Output != "" || s.opts.FailedOutput != "" {
 		if err := p.flush(true); err != nil {
 			return final, &WriteError{Path: s.opts.Output, Err: err}
 		}

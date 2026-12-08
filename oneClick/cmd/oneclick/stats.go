@@ -124,7 +124,7 @@ func (s *stageStats) put(e *sourceStat) {
 func (s *stageStats) save() {
 	data, err := json.MarshalIndent(statsFile{Tool: "oneclick", Entries: s.entries}, "", "  ")
 	if err == nil {
-		_ = os.WriteFile(s.path, data, 0o644)
+		_ = writeFileAtomic(s.path, data)
 	}
 }
 
@@ -329,9 +329,9 @@ func writeStatsReport(dir, txtPath, jsonPath string, redact func(string) string)
 			e.Reason = redact(e.Reason)
 		}
 	}
-	_ = os.WriteFile(txtPath, []byte(renderStats(entries)), 0o644)
+	_ = writeFileAtomic(txtPath, []byte(renderStats(entries)))
 	if data, err := json.MarshalIndent(entries, "", "  "); err == nil {
-		_ = os.WriteFile(jsonPath, data, 0o644)
+		_ = writeFileAtomic(jsonPath, data)
 	}
 	return entries
 }

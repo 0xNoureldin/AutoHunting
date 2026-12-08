@@ -110,6 +110,8 @@ func parseFlags(args []string) (*options, error) {
 	integer(&c.Timeout, 60, "t", "timeout")
 	integer(&c.URLTimeout, 60, "ut", "url-timeout")
 	str(&c.MaxStageTime, "6h", "max-stage-time")
+	integer(&c.MaxJS, defaultMaxJS, "max-js")
+	boolean(&c.JSAll, "js-all")
 	fs.Float64Var(&c.Rate, "rate", 0, "")
 	fs.Var(&headers, "H", "")
 	fs.Var(&headers, "header", "")
@@ -463,6 +465,9 @@ func run(args []string) int {
 			return 1
 		}
 	}
+	if folder := inSyncedFolder(out); folder != "" {
+		warn("The output folder is inside %s. Sync clients lock files while uploading them, and a run rewrites large files many times: that slows the run down and can make saves fail. A folder outside it is better (for example C:\\recon or ~/recon).", folder)
+	}
 	if resuming {
 		ok("Resuming previous run in %s", out)
 	} else {
@@ -543,6 +548,8 @@ func run(args []string) int {
 		resolver:   newDNSResolver(cfg.Resolvers),
 	}
 	p.tools = newToolRunner(ctx, repoRoot, logW, stageLive, maxStage)
+	p.tools.stageCtx = p.sctx
+	fmt.Fprintf(logW, "DNS servers: %s (from %s)\n", strings.Join(p.resolver.servers, " "), p.resolver.source)
 	p.webPorts, _ = parseWebPorts(cfg.WebPorts)
 
 	cacheDir := filepath.Join(repoRoot, "oneClick", "wordlists")
@@ -554,6 +561,7 @@ func run(args []string) int {
 	}
 
 	p.printBanner()
+	p.watchSkipRequests()
 	code := p.run()
 	logW.Flush()
 	if code == 130 {
@@ -660,6 +668,8 @@ func (p *pipeline) printBanner() {
 	row("concurrency", strconv.Itoa(c.Concurrency))
 	row("timeouts", fmt.Sprintf("%ds per request, %ds for URL enumeration, %s per stage", c.Timeout, c.URLTimeout, stageTimeLabel(c.MaxStageTime)))
 	row("output", p.out)
+	row("controls", "type s + Enter to skip the stage that is running (it keeps what it found), h + Enter for help;")
+	row("", "Ctrl+C stops the run, and -resume continues it")
 }
 
 func stageTimeLabel(s string) string {
@@ -760,6 +770,12 @@ Performance and output:
                              -active or -fuzz-urls)
   -max-stage-time <dur>      Stop a tool that runs longer than this and continue with what
                              it found (default 6h; 0 = no limit)
+  -max-js <n>                Analyze at most n JS files per run (default 20000; -1 = no
+                             limit). Versions of the same file (another build hash, cache
+                             buster, store id or query) are grouped and 2 per file are
+                             analyzed, the ones on live pages first; the rest is listed in
+                             js_not_analyzed.txt.
+  -js-all                    Analyze every JS URL: no grouping, no cap (slow on big targets)
   -resolvers <ip[,ip..]>     DNS servers to use instead of the system's
   -lv, -live                 Stream the tools' output to the terminal as well as the log
   -qs, -quiet-stages         With -live: only stage banners and summaries
@@ -771,6 +787,13 @@ technologies, certificate names, favicon hash), the takeover check (CNAME target
 service pages, dangling names, NS/MX delegations), robots.txt/sitemap.xml, JS analysis with
 source maps and archived copies, follow-up rounds, bucket and npm-package checks, URL
 intelligence, categories, per-source statistics, the HTML report and the JSON inventory.
+
+While it runs:
+  s + Enter                  Skip the stage that is running: it stops, keeps what it found,
+                             and the run continues with the next stage (a skipped stage is
+                             not run again on -resume). Creating a file named SKIP in the
+                             output folder does the same (for runs without a terminal).
+  Ctrl+C                     Stop the run; continue it later with -resume.
 
 What to open first:
   report.html                Everything on one page: findings by priority, hosts, secrets

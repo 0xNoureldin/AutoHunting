@@ -67,8 +67,10 @@ func testPipeline(t *testing.T, out string, cfg runConfig, dnsAddr string) *pipe
 		cfg: cfg, st: st, stats: loadStageStats(filepath.Join(out, "stats")), out: out, repoRoot: repoRoot,
 		logPath: filepath.Join(out, "oneclick.log"), log: logW, redact: red, ctx: ctx, roots: roots,
 		started: time.Now(), stageTotal: pipelineStages, resolver: newDNSResolver(dnsAddr),
+		netChecked: true, // no self-test traffic from the tests
 	}
 	p.tools = newToolRunner(ctx, repoRoot, logW, false, time.Minute)
+	p.tools.stageCtx = p.sctx
 	p.webPorts, _ = parseWebPorts(cfg.WebPorts)
 	return p
 }

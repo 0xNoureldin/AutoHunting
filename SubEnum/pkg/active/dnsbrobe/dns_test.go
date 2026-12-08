@@ -231,3 +231,36 @@ func TestProbeSubdomainsFiltersRotatingDeepWildcard(t *testing.T) {
 		t.Fatalf("expected only real.dev.test.local, got %v", alive)
 	}
 }
+
+// A candidate no resolver answered (a burst of timeouts) is asked again
+// once, instead of being taken for dead.
+func TestProbeRetriesUnansweredCandidates(t *testing.T) {
+	var mu sync.Mutex
+	seen := map[string]int{}
+	addr := startFakeDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		q := r.Question[0]
+		mu.Lock()
+		seen[q.Name]++
+		n := seen[q.Name]
+		mu.Unlock()
+		m := new(dns.Msg)
+		m.SetReply(r)
+		switch {
+		case q.Name == "flaky.retry.local." && q.Qtype == dns.TypeA && n == 1:
+			return // the first query gets no answer at all: a timeout
+		case q.Name == "flaky.retry.local." && q.Qtype == dns.TypeA:
+			m.Answer = append(m.Answer, &dns.A{Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("1.2.3.4")})
+		default:
+			m.Rcode = dns.RcodeNameError
+		}
+		_ = w.WriteMsg(m)
+	})
+	orig := client.DefaultResolvers
+	client.DefaultResolvers = []string{"udp:" + addr}
+	defer func() { client.DefaultResolvers = orig }()
+
+	rep := Probe([]string{"flaky.retry.local", "gone.retry.local"}, 1, 4)
+	if len(rep.Alive) != 1 || rep.Alive[0] != "flaky.retry.local" {
+		t.Fatalf("alive = %v; want the candidate whose first query timed out", rep.Alive)
+	}
+}

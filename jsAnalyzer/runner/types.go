@@ -41,6 +41,13 @@ type AnalyzeOptions struct {
 	ArchiveBaseURL string
 	// ArchivePause is the pause between two archive requests (0 = 1s).
 	ArchivePause time.Duration
+	// ArchiveCooldown is how long the archive is left alone after
+	// repeated failures (0 = 5 minutes, doubled each time, at most 1 hour).
+	ArchiveCooldown time.Duration
+	// ArchiveMax caps the archive requests of a run (0 = no cap). At one
+	// request per second the archive is what makes a run of thousands of
+	// dead files slow; past the cap, dead files fail as "transient".
+	ArchiveMax int
 
 	// SourceMaps: fetch each file's source map and analyse the original
 	// sources in it.
@@ -64,6 +71,12 @@ type AnalyzeOptions struct {
 	Output        string
 	FlushEvery    int
 	FlushInterval time.Duration
+	// FailedOutput, when set, is the file the URLs that could not be
+	// analyzed are written to (with Output's schedule), one per line:
+	// "<kind>\t<url>\t<error>", kind being FailPermanent or FailTransient
+	// (see FailureKind). URLs not reached because the run was interrupted
+	// are not in it.
+	FailedOutput string
 }
 
 // SecretsOnly reports whether secrets are the only thing being extracted,

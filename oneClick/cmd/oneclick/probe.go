@@ -108,6 +108,12 @@ type probeTarget struct {
 
 // probeOptions tunes probeTargets.
 type probeOptions struct {
+	// Ctx, when set, stops the probe early: no new target is started once
+	// it is done (requests already sent finish, within the timeout).
+	Ctx context.Context
+	// OnDone, when set, is called (from several goroutines) for every
+	// target the probe got through, whether it answered or not.
+	OnDone         func(probeTarget)
 	Concurrency    int
 	TimeoutSeconds int
 	// Inspect, when set, is given every response body and returns the name
@@ -168,6 +174,11 @@ func probeTargets(targets []probeTarget, opts probeOptions) []probeResult {
 		wg  sync.WaitGroup
 		sem = make(chan struct{}, concurrency)
 	)
+	ctx := opts.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+dispatch:
 	for _, t := range targets {
 		t.Host = strings.ToLower(strings.TrimSpace(t.Host))
 		if t.Host == "" {
@@ -177,10 +188,21 @@ func probeTargets(targets []probeTarget, opts probeOptions) []probeResult {
 			continue
 		}
 		seen[t] = struct{}{}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break dispatch
+		}
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(t probeTarget) {
 			defer func() { <-sem; wg.Done() }()
+			if opts.OnDone != nil {
+				defer opts.OnDone(t)
+			}
 			for _, group := range t.candidateURLs() {
 				for _, u := range group {
 					r, ok := probeOne(client, follow, u, opts)

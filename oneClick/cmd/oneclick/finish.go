@@ -25,7 +25,7 @@ import (
 // ---------------------------------------------------------------------
 
 func (p *pipeline) stageExtras() {
-	p.stage("Extras (related domains, GitHub leaks, nuclei, screenshots)")
+	p.stage("extras", "Extras (related domains, GitHub leaks, nuclei, screenshots)")
 	if c := p.cfg; !c.Related && c.GithubOrg == "" && !c.Nuclei && !c.Screenshots {
 		logf("none requested (-related, -github-org, -nuclei, -screenshots)")
 	}
@@ -69,7 +69,7 @@ func (p *pipeline) extraRelated() {
 		args := []string{"-i", p.path("input_domains.txt"), "-o", raw, "-t", strconv.Itoa(min(p.cfg.Timeout, 60)), "-c", strconv.Itoa(p.cfg.Concurrency)}
 		rc := p.tools.run("domenum", args)
 		var err error
-		if rc != 0 {
+		if !okRC(rc) {
 			err = fmt.Errorf("DomEnum exited with code %d (see oneclick.log)", rc)
 			warn("DomEnum did not finish cleanly (see %s)", p.logPath)
 		}
@@ -86,7 +86,7 @@ func (p *pipeline) extraRelated() {
 			}
 		}
 		p.stats.found("extras", "related-domains", n, time.Since(start), err)
-		if rc == 0 && !p.interrupted() {
+		if okRC(rc) && !p.interrupted() {
 			p.done(func(c *completedPhases) { c.Related = true })
 		}
 	}
@@ -126,7 +126,7 @@ func (p *pipeline) extraGithub() {
 	_ = os.Remove(reportPath)
 	rc := p.tools.run("ghscan", []string{"-org", p.cfg.GithubOrg, "-out", reportPath})
 	var err error
-	if rc != 0 {
+	if !okRC(rc) {
 		err = fmt.Errorf("ghscan exited with code %d (see oneclick.log)", rc)
 		warn("ghscan did not finish cleanly (see %s)", p.logPath)
 	}
@@ -158,7 +158,7 @@ func (p *pipeline) extraGithub() {
 	_ = writeLines(outPath, lines)
 	p.stats.found("extras", "github-leaks", len(lines), time.Since(start), err)
 	ok("%d possible secret(s) in the public repositories of %s -> %s", len(lines), p.cfg.GithubOrg, outPath)
-	if rc == 0 && !p.interrupted() {
+	if okRC(rc) && !p.interrupted() {
 		p.done(func(c *completedPhases) { c.Github = true })
 	}
 }
@@ -210,7 +210,7 @@ func (p *pipeline) extraNuclei() {
 	args = append(args, strings.Fields(p.cfg.NucleiArgs)...)
 	rc := p.tools.execute("nuclei", bin, p.out, args)
 	var runErr error
-	if rc != 0 {
+	if !okRC(rc) {
 		runErr = fmt.Errorf("nuclei exited with code %d (see oneclick.log)", rc)
 		warn("nuclei did not finish cleanly (see %s)", p.logPath)
 	}
@@ -218,7 +218,7 @@ func (p *pipeline) extraNuclei() {
 	_ = writeLines(outPath, lines)
 	p.stats.found("extras", "nuclei", len(lines), time.Since(start), runErr)
 	ok("%d nuclei finding(s) -> %s (raw: %s)", len(lines), outPath, jsonl)
-	if rc == 0 && !p.interrupted() {
+	if okRC(rc) && !p.interrupted() {
 		p.done(func(c *completedPhases) { c.Nuclei = true })
 	}
 }
@@ -290,7 +290,7 @@ func (p *pipeline) extraScreenshots() {
 	}
 	start := time.Now()
 	dir := p.path("screenshots")
-	shots, err := report.Screenshots(p.ctx, todo, dir, report.ShotOptions{Concurrency: min(max(p.cfg.Concurrency/3, 2), 6)})
+	shots, err := report.Screenshots(p.sctx(), todo, dir, report.ShotOptions{Concurrency: min(max(p.cfg.Concurrency/3, 2), 6)})
 	for u, f := range shots {
 		p.shots[u] = f
 	}
@@ -398,6 +398,9 @@ func (p *pipeline) stageReport() int {
 	}
 	fmt.Fprintf(&b, "%-22s %s   (gf/)\n", "gf candidates:", gfSummary(p.sum.intel))
 	fmt.Fprintf(&b, "%-22s %d with results, %d empty, %d failed, %d skipped   (source_stats.txt)\n", "sources/methods:", p.sum.srcOK, p.sum.srcEmpty, p.sum.srcFail, p.sum.srcSkp)
+	if sk := p.st.skippedStages(); len(sk) > 0 {
+		fmt.Fprintf(&b, "%-22s %s   (stopped early on request: their results are partial)\n", "skipped stages:", strings.Join(sk, ", "))
+	}
 	if diff != nil {
 		if s := diff.Summary(); s != "" {
 			fmt.Fprintf(&b, "\nchanges since %s (diff.txt):\n  %s\n", p.cfg.DiffDir, strings.ReplaceAll(s, "\n", "\n  "))
@@ -409,7 +412,7 @@ func (p *pipeline) stageReport() int {
 	fmt.Fprintf(&b, "%-22s inventory.json / inventory.jsonl\n", "inventory:")
 	fmt.Fprintf(&b, "%-22s oneclick.log\n", "full log:")
 	summaryText := b.String()
-	if err := os.WriteFile(p.path("SUMMARY.txt"), []byte(summaryText), 0o644); err != nil {
+	if err := writeFileAtomic(p.path("SUMMARY.txt"), []byte(summaryText)); err != nil {
 		fail("Could not write summary: %v", err)
 		return 1
 	}
@@ -429,7 +432,7 @@ func (p *pipeline) stageReport() int {
 	}
 	var failedTools []string
 	for _, name := range sortedKeys(p.toolRC) {
-		if p.toolRC[name] != 0 {
+		if !okRC(p.toolRC[name]) {
 			failedTools = append(failedTools, name)
 		}
 	}

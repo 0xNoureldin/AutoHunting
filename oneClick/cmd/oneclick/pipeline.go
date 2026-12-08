@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/noureldinSAF/AutoHunting/netx"
@@ -55,14 +56,18 @@ type pipeline struct {
 	related  map[string]string // out-of-scope certificate name -> where it was seen
 	shots    map[string]string // live service URL -> screenshot file
 
+	ctl        stageControl
 	stageNo    int
 	stageTotal int
 	toolRC     map[string]int
 	durDNS     time.Duration
 	durPorts   time.Duration
 	durProbe   time.Duration
-	tarpits    map[string]bool
-	learned    int // in-scope names learned from certificates, CSP and redirects
+	tarpits    map[string]bool // addresses already reported as tarpits
+	netChecked bool            // the fake-connect self-test ran
+	fakeConn   bool            // the network answers connects for every address
+	learned    int             // in-scope names learned from certificates, CSP and redirects
+	catSig     string          // subdomains.txt and urls.txt as of the last category refresh
 	sum        summary
 }
 
@@ -89,9 +94,13 @@ func (p *pipeline) path(name string) string { return filepath.Join(p.out, name) 
 // statePath is a file of the run's internal state (not a deliverable).
 func (p *pipeline) statePath(name string) string { return filepath.Join(p.out, "state", name) }
 
-func (p *pipeline) stage(format string, a ...any) {
+// stage starts the stage key: it prints the banner and gives the stage a
+// context of its own, so the user can skip it (see skip.go).
+func (p *pipeline) stage(key, format string, a ...any) {
 	p.stageNo++
-	step("[%d/%d] %s", p.stageNo, p.stageTotal, fmt.Sprintf(format, a...))
+	title := fmt.Sprintf(format, a...)
+	p.beginStage(key, title)
+	step("[%d/%d] %s", p.stageNo, p.stageTotal, title)
 }
 
 // done records a finished phase in the resume checkpoint.
@@ -247,7 +256,7 @@ func (p *pipeline) hostRound(verbose bool) (newHosts, newLive int) {
 		h, l, learned := p.hostPass(verbose && i == 0)
 		newHosts += h
 		newLive += l
-		if learned == 0 || p.interrupted() {
+		if learned == 0 || p.stopping() {
 			break
 		}
 		logf("the HTTP probe revealed %d more in-scope host(s) (certificates, CSP, redirects): resolving and probing them", learned)
@@ -259,7 +268,7 @@ func (p *pipeline) hostRound(verbose bool) (newHosts, newLive int) {
 func (p *pipeline) hostPass(banners bool) (newHosts, newLive, learned int) {
 	// --- DNS ---------------------------------------------------------------
 	if banners {
-		p.stage("DNS resolution (A/AAAA, full CNAME chains, CDN detection) and zone records")
+		p.stage("dns", "DNS resolution (A/AAAA, full CNAME chains, CDN detection) and zone records")
 	}
 	start := time.Now()
 	hosts, _ := readLines(p.path("subdomains.txt"))
@@ -273,11 +282,12 @@ func (p *pipeline) hostPass(banners bool) (newHosts, newLive, learned int) {
 			todo = append(todo, h)
 		}
 	}
-	for _, d := range p.resolver.resolveAll(todo, p.cfg.Concurrency) {
+	resolvedNow := p.resolver.resolveAllCtx(p.sctx(), todo, p.cfg.Concurrency)
+	for _, d := range resolvedNow {
 		d := d
 		p.dns[d.Host] = &d
 	}
-	newHosts = len(todo)
+	newHosts = len(resolvedNow)
 	_ = saveJSON(p.statePath("dns.json"), p.sortedDNS())
 	p.durDNS += time.Since(start)
 	if banners {
@@ -286,7 +296,7 @@ func (p *pipeline) hostPass(banners bool) (newHosts, newLive, learned int) {
 
 	// --- Ports -------------------------------------------------------------
 	if banners {
-		p.stage("Port discovery (web-port sweep per address%s)", map[bool]string{true: " + " + portScanStatus(true, p.cfg.AllPorts, p.cfg.PortsSpec)[4:], false: ""}[p.cfg.PortScan])
+		p.stage("ports", "Port discovery (web-port sweep per address%s)", map[bool]string{true: " + " + portScanStatus(true, p.cfg.AllPorts, p.cfg.PortsSpec)[4:], false: ""}[p.cfg.PortScan])
 	}
 	start = time.Now()
 	ips := p.allIPs()
@@ -294,19 +304,27 @@ func (p *pipeline) hostPass(banners bool) (newHosts, newLive, learned int) {
 		if banners {
 			warn("A proxy is set: skipping the direct port sweep and port scan (they cannot go through an HTTP proxy); the default web ports are probed instead")
 		}
+	} else if p.checkFakeConnects(); p.fakeConn {
+		if banners {
+			logf("port discovery is off on this network (see the warning above): ports 80 and 443 are probed")
+		}
 	} else {
-		covered, open := p.ports.sweep(p.ctx, ips, p.webPorts, p.cfg.Concurrency)
+		covered, open := p.ports.sweep(p.sctx(), ips, p.webPorts, p.cfg.Concurrency)
 		if covered > 0 {
 			logf("web-port sweep: %d address(es), %d open web port(s)", covered, open)
 		}
-		if p.cfg.PortScan {
+		if p.cfg.PortScan && p.st.wasSkipped("ports") {
+			if banners {
+				logf("the port scan was skipped earlier in this run: not starting it again")
+			}
+		} else if p.cfg.PortScan {
 			portList, err := portScanPorts(p.cfg.AllPorts, p.cfg.PortsSpec)
 			if err != nil {
 				warn("Invalid -ports value, using the top 100 ports: %v", err)
 				portList = scan.Top100Ports
 			}
 			raw, _ := os.OpenFile(p.statePath("ports_live.txt"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-			scanned, open, tarpits := p.ports.fullScan(p.ctx, ips, portList, p.cfg.Concurrency, func(ip string, port int) {
+			scanned, open, _ := p.ports.fullScan(p.sctx(), ips, portList, p.cfg.Concurrency, func(ip string, port int) {
 				if raw != nil {
 					fmt.Fprintf(raw, "%s:%d\n", ip, port)
 				}
@@ -317,18 +335,15 @@ func (p *pipeline) hostPass(banners bool) (newHosts, newLive, learned int) {
 			if scanned > 0 {
 				logf("port scan: %d address(es) (CDN addresses skipped), %d open port(s)", scanned, open)
 			}
-			for _, ip := range tarpits {
-				p.tarpits[ip] = true
-				warn("Ignoring %s: %d+ ports reported open -- almost certainly a firewall/tarpit accepting every connection, not real services", ip, tarpitOpenPortThreshold)
-			}
 		}
+		p.reportTarpits()
 	}
 	_ = saveJSON(p.statePath("open_ports.json"), p.ports)
 	p.durPorts += time.Since(start)
 
 	// --- HTTP probe --------------------------------------------------------
 	if banners {
-		p.stage("HTTP probing (every open web port: status, title, tech, TLS names, favicon hash)")
+		p.stage("probe", "HTTP probing (every open web port: status, title, tech, TLS names, favicon hash)")
 	}
 	start = time.Now()
 	var targets []probeTarget
@@ -348,16 +363,24 @@ func (p *pipeline) hostPass(banners bool) (newHosts, newLive, learned int) {
 		}
 	}
 	if len(targets) > 0 {
+		// Only the targets the probe got through are recorded: after a
+		// skip or an interrupt the rest are probed in the next round.
+		var doneMu sync.Mutex
+		var finished []probeTarget
 		results := probeTargets(targets, probeOptions{
+			Ctx:            p.sctx(),
 			Concurrency:    max(p.cfg.Concurrency, 20),
 			TimeoutSeconds: p.cfg.Timeout,
 			Inspect:        takeoverInspector(p.chainOf),
 			Favicons:       true,
+			OnDone: func(t probeTarget) {
+				doneMu.Lock()
+				finished = append(finished, t)
+				doneMu.Unlock()
+			},
 		})
-		if !p.interrupted() {
-			for _, t := range targets {
-				p.probed[t.Host+":"+strconv.Itoa(t.Port)] = true
-			}
+		for _, t := range finished {
+			p.probed[t.Host+":"+strconv.Itoa(t.Port)] = true
 		}
 		var names []string
 		for _, r := range results {
@@ -540,4 +563,39 @@ func (p *pipeline) liveURLs() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// checkFakeConnects runs the fake-connect self-test once per run (see
+// networkFakesConnects).
+func (p *pipeline) checkFakeConnects() {
+	if p.netChecked {
+		return
+	}
+	p.netChecked = true
+	if fake, addr := networkFakesConnects(p.sctx(), 4*time.Second); fake {
+		p.fakeConn = true
+		warn("This network accepts TCP connections to addresses that cannot exist (%s answered): a firewall, VPN, proxy or antivirus completes every handshake itself, so every port of every address would look open. The web-port sweep and the port scan are skipped; the HTTP probe tries ports 80 and 443. Run from another network (a VPS) for port discovery.", addr)
+		fmt.Fprintf(p.log, "network self-test: a connect to %s succeeded; port discovery skipped\n", addr)
+	}
+}
+
+// reportTarpits lists the addresses whose port results are ignored (in
+// tarpits.txt) and says so once, instead of one warning per address.
+func (p *pipeline) reportTarpits() {
+	all := p.ports.tarpitIPs()
+	fresh := 0
+	for _, ip := range all {
+		if !p.tarpits[ip] {
+			p.tarpits[ip] = true
+			fresh++
+		}
+	}
+	if fresh == 0 {
+		return
+	}
+	_ = writeLines(p.path("tarpits.txt"), all)
+	warn("%d address(es) accept a connection on nearly every port (%d+ in a scan, or most of the web ports): a firewall or tarpit answering for everything, not real services. Their port results are ignored -> %s", fresh, tarpitOpenPortThreshold, p.path("tarpits.txt"))
+	if ips := p.allIPs(); len(ips) >= 5 && len(all)*2 >= len(ips) {
+		warn("That is %d of %d address(es): the cause is more likely your own network (VPN, proxy, antivirus) than the target", len(all), len(ips))
+	}
 }

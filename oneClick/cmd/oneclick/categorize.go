@@ -51,8 +51,9 @@ var adminCategory = keywordCategory{
 	tokens: set(
 		"adm", "administrator", "administration", "superuser", "sysop",
 		"cpanel", "whm", "plesk", "webmin", "cp", "acp", "panel", "controlpanel",
-		"dashboard", "console", "manage", "manager", "management", "mgmt",
-		"backoffice", "backend", "staff", "moderator", "moderation",
+		"dashboard", "dashboards", "console", "manage", "manager", "management", "mgmt",
+		"backoffice", "backend", "backstage", "staff", "moderator", "moderation",
+		"supervisor", "operator", "internal", "intranet", "sudo", "superadmin",
 	),
 }
 

@@ -34,6 +34,8 @@ func main() {
 	sourceMapsFlag := flag.Bool("sourcemaps", false, "Fetch each file's source map and analyze the original sources in it")
 	verifyFlag := flag.Bool("verify", false, "Check found tokens of supported types with one read-only identity call each (GitHub, GitLab, Slack, Stripe, SendGrid, DigitalOcean, npm, Telegram, Hugging Face)")
 	patternsFlag := flag.String("patterns", "", "Extra secret signature file (YAML, same format as runner/patterns/regexes.yaml)")
+	failedFlag := flag.String("failed", "", "Write the URLs that could not be analyzed to this file (\"permanent|transient<TAB>url<TAB>error\" per line, written with -o's schedule)")
+	archiveMaxFlag := flag.Int("archive-max", 0, "With -archive: ask the archive at most this many times in this run (0 = no limit; it is asked at most once a second)")
 
 	flag.Parse()
 
@@ -50,6 +52,8 @@ func main() {
 		Verify:       *verifyFlag,
 		PatternsFile: *patternsFlag,
 		Output:       *output,
+		FailedOutput: *failedFlag,
+		ArchiveMax:   *archiveMaxFlag,
 	}
 	logify.Infof("HTTP timeout: %s", opts.Timeout)
 

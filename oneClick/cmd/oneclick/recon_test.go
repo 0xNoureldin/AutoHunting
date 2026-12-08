@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/miekg/dns"
 )
 
 func TestMatchService(t *testing.T) {
@@ -185,5 +187,30 @@ func TestMergeLinesInto(t *testing.T) {
 	lines, _ := readLines(dst)
 	if strings.Join(lines, ",") != "a,b,c" {
 		t.Errorf("dst = %v", lines)
+	}
+}
+
+// Dangling CNAMEs to targets nobody can claim again are listed as stale
+// DNS, not reported as takeover leads.
+func TestTakeoverNotClaimableTargets(t *testing.T) {
+	dnsAddr := fakeDNS(t, func(q dns.Question, m *dns.Msg) { m.Rcode = dns.RcodeNameError })
+	in := takeoverInput{Resolver: newDNSResolver(dnsAddr), DNS: []hostDNS{
+		{Host: "p.example.com", Chain: []string{"u2787339.wl090.sendgrid.net"}, Dangling: true},
+		{Host: "clover.example.com", Chain: []string{"reticulated-meadowlark-fvpmshahuvxo2ryy91fqe27k.herokudns.com"}, Dangling: true},
+		{Host: "cdn12.example.com", Chain: []string{"cdn12.example.com.cdn.cloudflare.net"}, Dangling: true},
+		{Host: "grow1.example.com", Chain: []string{"695-jjt-333.mktoweb.com"}, Dangling: true},
+		{Host: "app.example.com", Chain: []string{"gone-app.azurewebsites.net"}, Dangling: true},
+	}}
+	cands, dangling := checkTakeovers(in, 4)
+	if len(cands) != 1 || !strings.Contains(cands[0], "azurewebsites") {
+		t.Errorf("candidates = %v; want only the Azure one", cands)
+	}
+	if len(dangling) != 5 {
+		t.Errorf("dangling = %v; want all 5 listed", dangling)
+	}
+	for _, d := range dangling {
+		if !strings.Contains(d, "azurewebsites") && !strings.Contains(d, "not claimable") {
+			t.Errorf("no reason given: %s", d)
+		}
 	}
 }
