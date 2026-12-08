@@ -1,418 +1,69 @@
-# 🚀 AutoHunting
+# AutoHunting
 
-**AutoHunting** is a collection of automation tools designed to streamline and enhance the bug bounty hunting workflow.  
-This repository brings together multiple recon, scanning, and analysis utilities to help identify vulnerabilities efficiently.
+**Recon automation for bug bounty hunting.** One command, **oneClick**, runs the whole recon of a
+target. It is built on a set of tools that also work on their own.
 
----
+![Go](https://img.shields.io/badge/Go-1.25%2B-00ADD8?logo=go&logoColor=white)
+![License: PolyForm Noncommercial](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)
 
-## 🎯 Purpose
-
-The goal of this project is to:
-- Automate repetitive bug bounty tasks
-- Improve recon efficiency
-- Reduce manual effort
-- Provide a modular toolkit for security researchers
+**Contents:** [oneClick](#oneclick) · [Quick start](#quick-start) · [How it works](#how-it-works) ·
+[Pipeline](#pipeline) · [Flags](#flags) · [The tools](#the-tools) ·
+[Using the tools on their own](#using-the-tools-on-their-own) ·
+[Traffic policy](#target-traffic-policy-all-tools) · [License](#license)
 
 ---
 
-## 🧰 Tools Overview
+## oneClick
 
-Below is a description of each tool included in this repository:
+The whole recon in one command: `oneclick -d example.com -full`
 
----
+- **15 stages**, from subdomains to the report. Every stage builds on what the earlier ones found.
+- **Nothing found late is left behind**: new hosts go through every stage in follow-up rounds.
+- **Safe to stop**: results are saved as it goes. Resume a run, or skip a slow stage.
+- **Nothing hides**: every source reports how many results it found, so a broken one shows.
+- **One scope, one traffic policy** for every tool: rate limit, headers, proxy, exclusions.
 
-### 🔍 AI_Validator
-Validates discovered info and filters out non-relevant or inactive targets to improve the quality of recon results using AI.
+### The flow at a glance
 
----
-
-### 🐳 DockerScanner
-Scans Docker images and containers for:
-- Secrets (API keys, tokens)
-- Misconfigurations
-- Sensitive files  
-Useful for supply chain and DevOps security testing.
-
----
-
-### 🌐 DomEnum
-Performs domain enumeration to discover:
-- Subdomains
-- Related domains  
-Helps expand the attack surface during reconnaissance.
-
----
-
-### 🔗 URLenum
-Extracts and enumerates URLs from various sources to identify:
-- Hidden endpoints
-- API routes
-- Interesting parameters
-
----
-
-### 🧠 SubEnum
-Subdomain enumeration tool designed to:
-- Discover subdomains from multiple sources
-- Aggregate and clean results
-
----
-
-### 📡 asn2cidr
-Converts ASN (Autonomous System Number) into CIDR ranges.  
-Useful for identifying IP ranges owned by a target organization.
-
----
-
-### 🌍 cidr2ips
-Expands CIDR ranges into individual IP addresses for scanning and analysis.
-
----
-
-### 🧪 dnsenum
-Performs DNS enumeration to gather:
-- Records (A, MX, TXT, etc.)
-- Subdomains
-- DNS misconfigurations
-
----
-
-### 🧵 fuzzing
-Automates fuzzing of:
-- Endpoints
-- Parameters
-- Inputs  
-Helps discover hidden functionality and vulnerabilities.
-
----
-
-### 🧠 jsAnalyzer
-Analyzes JavaScript files and source maps to extract:
-- Secrets (with the code around them, optionally verified)
-- Endpoints and parameter names
-- Cloud buckets, subdomains and npm package names
-- Original sources from source maps, and archived copies of deleted files
-
----
-
-### 🔐 jwt
-Handles JWT (JSON Web Token) analysis:
-- Decoding tokens
-- Checking weaknesses
-- Testing for common misconfigurations
-
----
-
-### 📦 npm
-Scans npm packages for:
-- Exposed secrets
-- Malicious patterns
-- Supply chain risks
-
----
-
-### ⚡ nuclei
-Integration or wrapper for **Nuclei** to automate vulnerability scanning using templates.
-
----
-
-### 🔎 portScanner
-Performs port scanning to identify:
-- Open ports
-- Running services  
-Scans the top 100 most common ports by default; `-all-ports` scans all 65535, or `-ports` scans
-a specific comma-separated list/range. Useful for network-level recon.
-
----
-
-### 🧬 regex
-Custom regex-based engine used to:
-- Detect secrets
-- Extract patterns from files and responses
-
----
-
-### ☁️ s3
-Scans for exposed AWS S3 buckets and misconfigurations:
-- Public access
-- Sensitive file exposure
-
----
-
-### 🌍 vhosts
-Discovers virtual hosts associated with a target, two ways:
-- Given a list of hosts, groups them by the IP(s) they resolve to
-- Given a list of candidate hosts **and** a target IP/host, fuzzes the HTTP `Host` header
-  against that one target to find vhosts with no DNS record of their own -- hidden domains
-  and internal services a server routes to but that DNS never reveals
-
----
-
-### 🧾 whois
-Performs WHOIS lookups to gather:
-- Ownership details
-- Registration data
-- Related infrastructure
-
----
-
-### ⚡ oneClick
-The pipeline that ties the tools above together into one command:
-**subdomains → address ranges → DNS → ports → HTTP probe → takeover check → vhosts / origin
-servers → API discovery → URLs → JS analysis → follow-up rounds → bucket / npm checks → URL
-intel → report**. SubEnum, URLEnum, jsAnalyzer and vhoster do the heavy enumeration; DNS, port
-discovery, HTTP probing and the analysis run inside oneClick on one shared model of the target,
-so every stage builds on the previous ones, hosts discovered late are processed too, and an
-interrupted run resumes where it stopped. Every request to the target follows one policy (rate
-limit, extra headers, proxy, exclusions), every source reports how many results it produced,
-and the result is an HTML report plus a JSON inventory. `oneclick -d example.com -full` runs
-everything. See [Module Usage Details](#-module-usage-details) below.
-
-**How it all fits together:** the flow poster shows every stage, what each needs and gives,
-the follow-up loop, and which stage depends on which (click to open full size).
+Every stage, what it needs and gives, the follow-up loop, and which stage uses which.
+Click the poster for full size ([HTML version](docs/poster/oneclick-flow.html)).
 
 [![oneClick flow poster](docs/poster/oneclick-flow.png)](docs/poster/oneclick-flow.png)
 
----
+### Quick start
 
-## ⚙️ Installation
+Needs Go 1.25 or newer. Optional: `nuclei` (for `-nuclei`), Chrome/Chromium (for `-screenshots`).
 
 ```bash
-git clone --branch ReconEngine --single-branch https://github.com/0xNoureldin/AutoHunting.git
+git clone https://github.com/0xNoureldin/AutoHunting.git
 cd AutoHunting
+go install ./oneClick/cmd/oneclick     # puts oneclick in $(go env GOPATH)/bin: keep it on your PATH
+
+oneclick -d example.com -full          # everything
 ```
 
-## 🤖 Notes
-
-This tool is built using patterns described in my [Go Syntax & Notes](https://github.com/noureldinSAF/GoLearning) repository. It demonstrates concurrency with goroutines, HTTP requests, and parsing logic tailored for recon tasks. Feel free to explore the code to learn how these patterns are applied in a real-world reconnaissance tool.
-
-## 📘 Module Usage Details
-
-### asn2cidr
-Converts autonomous system numbers (ASNs) into CIDR ranges. Navigate to the `asn2cidr` directory and run:
-```bash
-./asnmap -asn AS32934   # ASN for Facebook
-```
-
-### cidr2ips
-Transforms a list of CIDR blocks into individual IP addresses. Place your CIDRs in a `list.txt` file and run:
-```bash
-cat list.txt | go run .
-```
-
-### asn2cidr + cidr2ips
-Combine both modules by piping output from `asn2cidr` into `cidr2ips`:
-```bash
-./asn2cidr/asnmap -asn AS32934 | go run .
-```
-Use `wc -l` to count the resulting IPs.
-
-### Domain Enumeration (DomEnum)
-Enumerate all domains related to a company by name (passive or active). From `DomEnum/cmd/DomEnum`:
-```bash
-go run . -h
-go run . -q Swisscom -o swisscomDomains.txt                # passive
-go run . -q Swisscom -o swisscomDomains.txt -active       # passive + active
-go run . -q Swisscom -o swisscomDomains.txt -active -t 60 # set timeout in seconds
-```
-Passive enumeration uses three sources:
-1. `crtsh` – no API key required.
-2. `whoisfreaks` – free with API key; results are paginated (50 domains per page). To fetch all pages automatically, modify `ro.CurrentPage >= 1` to `ro.TotalPages >= ro.TotalPages` in `whoisfreaks.go`. A paid plan removes rate limits.
-3. `whoisxmlapi` – paid.
-
-APIs for all modules are configured in [`DomEnum/internal/config/config.yaml`](https://github.com/noureldinSAF/AutoHunting/tree/main/DomEnum/cmd/DomEnum/internal/config/config.yaml). Provide keys for `whoisfreaks` or `whoisxmlapi` to enable those sources.
-
-### DnsEnum
-Checks DNS records (A, AAAA, CNAME, etc.) for a target:
-```bash
-go run .
-# or display help
-go run ./main.go -h
-```
-
-### SubEnum
-Enumerates subdomains. In `SubEnum/cmd/subenum`:
-```bash
-go run . -h
-go run . -i domains.txt -o subs.txt -stats stats.json                    # passive sources
-go run . -active -c 10 -i domains.txt -o subs.txt                        # + zone transfer
-go run . -mutations -c 20 -i domains.txt -o subs.txt                     # + permutation guessing
-go run . -w wordlist.txt -i domains.txt -o subs.txt                      # + DNS brute-force
-go run . -recursive -w wordlist.txt -i domains.txt -o subs.txt           # + enumerate below found subdomains
-```
-`-active` (zone transfer against every name server), `-mutations` (alterx permutations),
-`-w <wordlist>` (DNS brute-force) and `-recursive` (passive sources and brute-force again below
-the subdomains that were found; `-recursive-words`, `-recursive-max` bound it) are independent
-and combine freely. Things worth knowing:
-- **Wildcard zones.** A name that only matches the zone's wildcard is not thrown away: it is
-  requested over HTTP next to random sibling names and kept when the server answers it
-  differently. Dangling aliases (NXDOMAIN with a CNAME) are kept too -- they are the takeover
-  candidates.
-- **Results are written as the run goes** (`-o` is rewritten atomically after every step, and
-  DNS brute-force keeps names as they resolve), so an interrupted run keeps what it found. On
-  Ctrl+C or SIGTERM the names and the `-stats` report are written before exiting (code 130):
-  sources that were still running are listed as stopped, later steps as not reached. The exit
-  code is 1 only for a fatal problem (unreadable input/wordlist/config); a failed source is
-  recorded in `-stats` and the run continues.
-- **API keys** go in `config.yaml` next to the binary's source (template:
-  `config.example.yaml`), or in the directory named by the `F` environment variable. Key values
-  are removed from every log line, error and the stats file. Requests to the sources verify TLS
-  certificates (`SUBENUM_INSECURE_TLS=1` turns that off).
-
-### vhost (virtual host and origin discovery)
-In `vhosts/cmd/vhoster`, two modes depending on whether `-targets` (alias `-ips`) is given:
-```bash
-# Mode 1: group known hosts by the IP(s) they resolve to
-go run . -hosts subs.txt -output vhostedSubs
-
-# Mode 2: ask chosen addresses for names -- finds hosts with NO DNS record, and origin
-# servers that answer for names that are publicly served through a CDN
-go run . -hosts candidates.txt -targets targets.txt -output vhostResults -concurrency 10
-```
-`targets.txt` has one target per line, optionally followed by the zones it should be asked
-about: `203.0.113.10 example.com,example.org`, `203.0.113.10:8443`, `https://203.0.113.10:8443`.
-`candidates.txt` holds full hostnames (`admin.example.com`); a candidate is only sent to targets
-of its zone. For every candidate the request goes to `scheme://<candidate>/` over a connection
-pinned to the target address, so the name is in the **TLS SNI as well as the Host header**
-(servers that route on SNI are invisible to Host-header-only fuzzing). A candidate is reported
-when its answer differs -- status, length beyond a tolerance, title or redirect target -- from
-what a random sibling name in the same zone gets *at that moment*, so a server that answers
-every unknown name the same way, or a WAF that starts blocking mid-scan, yields nothing.
-Outputs: `<output>.json` (target -> hosts), `<output>_403.json` (hosts with their own, distinct
-403) and `<output>_details.json` (base URL, status, length, title per hit). A target that fails
-30 times in a row is given up instead of stalling the run (`-target-concurrency` targets are
-scanned in parallel).
-
-### portScanner
-Performs TCP (or UDP) port scanning:
-```bash
-go run . -host-file subs.txt -host-threads 52 -threads 86 -output-file ports.txt -timeout 3       # top 100 ports (default)
-go run . -host example.com -all-ports -output-file ports.txt                                       # all 65535 ports
-go run . -host example.com -ports 80,443,8000-8100 -output-file ports.txt                           # specific ports/ranges
-```
-`-ports` (comma-separated ports and/or ranges, e.g. `80,443,1000-2000`) takes precedence over
-`-all-ports` if both are given; with neither, it scans `Top100Ports`, the built-in list of the
-100 most commonly open ports.
-Open ports are appended to `-output-file` as they are found (Ctrl+C keeps them). The scanner
-itself is the importable package `portScanner/scan` (`scan.Run(ctx, hosts, opts)`), which is
-what oneClick calls in-process.
-
-### URLEnum (passive and active)
-Enumerates URLs. In `URLEnum/cmd/URLEnum`:
-```bash
-go run . -i subs.txt -subs -o urls.txt -pc 20 -ac 50 -timeout 400 -active      # passive + crawl + headless
-go run . -i subs.txt -subs -o urls.txt -w wordlist.txt                          # + path fuzzing
-go run . -i subs.txt -subs -o urls.txt -scope roots.txt -seeds live.txt -stats stats.json -meta meta.jsonl
-go run . -seeds live.txt -scope roots.txt -no-passive -active -o urls.txt       # active methods only, given seeds
-```
-- **Passive sources**: Wayback Machine (paged with the resume key, so large sites are not cut
-  off), Common Crawl (the four most recent indexes), urlscan, AlienVault OTX, VirusTotal.
-  `-meta <file>` saves the capture timestamp, status and MIME type per archived URL.
-- **Always on for live hosts**: `robots.txt` and sitemaps (nested indexes included).
-- **`-active`**: a crawler (stays on the seed host, records every in-scope link and every
-  form as `action?field=&field=`; forms are never submitted) and a headless browser (one
-  browser, one tab per seed: every request the page makes is captured, POST bodies become
-  `url?name=&name=`).
-- **`-w <wordlist>`**: path fuzzing with a baseline per path shape (plain, dotfile, trailing
-  slash, extension) and a live control request for every hit; it stops on a run of 429/503
-  instead of hammering a host that is rate-limiting.
-- **`-scope <file>`** (root domains) limits every source and method; **`-seeds <file>`** takes
-  live base URLs (`http://host:8080`) from the caller instead of probing; **`-no-passive`** skips
-  the archives.
-- Results are written to `-o` as the run goes (atomic rewrite after every phase), URLs are
-  de-duplicated across scheme and across numeric/UUID path segments, and the exit code is 1 on
-  a fatal error. API keys never appear in logs or the stats file.
-- On Ctrl+C or SIGTERM the URLs and the `-stats` report are written before exiting (code 130):
-  sources still running are listed with what they had returned, later methods as not reached.
-- A passive source that fails 6 queries in a row without returning a single URL is given up on
-  for the rest of the run (and listed as failed), instead of costing one timeout per subdomain.
-- Passive enumeration takes a few minutes; active enumeration can take much longer -- give
-  headless browsing a reasonable `-timeout`.
-
-### JSAnalyzer
-Analyzes JavaScript files (`.js`, `.mjs`, `.cjs`) and source maps (`.map`): secrets, endpoints,
-parameter names, cloud buckets, subdomains and npm package names.
-```bash
-go run . -i js.txt -o output.json -c 10 -timeout 60 -archive -sourcemaps
-```
-| flag | meaning |
-|---|---|
-| `-i <file>` | URLs to analyze, one per line (see `jsAnalyzer/GetJSOnlyCMD.txt` for a filter) |
-| `-o <file>` | results (JSON). Written while running (every 100 URLs or 60s) and replaced atomically, so an interrupt keeps what was done; `""` prints to stdout at the end |
-| `-only <list>` | any of `secrets,endpoints,params,cloud,subdomains,npm`; everything else is turned off |
-| `-archive` | when a file is gone from the live site, analyze its latest Wayback Machine copy. When the archive stops answering it is paused (5 minutes, doubling up to 1 hour) instead of being switched off for the rest of the run |
-| `-archive-max <n>` | at most n archive lookups per run (0 = no limit) |
-| `-failed <file>` | write the URLs that could not be fetched, with the reason and `permanent` (404, 410, 403, an HTML page instead of JS, a name that does not exist) or `transient` (timeout, 429, 5xx, connection reset): a caller can retry only the transient ones |
-| `-sourcemaps` | fetch each file's source map and analyze the original sources inside it |
-| `-verify` | check found tokens of supported types with one read-only identity call each (GitHub, GitLab, Slack, Stripe, SendGrid, DigitalOcean, npm, Telegram, Hugging Face). This *uses* the token: only where the program allows it |
-| `-patterns <file>` | extra secret signatures (YAML, same format as `runner/patterns/regexes.yaml`) |
-| `-c`, `-timeout` | concurrent workers; per-request timeout in seconds |
-
-Minified code is beautified before it is scanned, so every secret comes with the code around it
-(`context`), its `line`, where it was found (`source`: `live`, `archive` or `sourcemap`, plus
-`file` for source-map matches) and, when `-verify` ran, `verified` (`valid`, `invalid`,
-`error`). JWTs are decoded (`details`). Secret signatures are the built-in ones plus the
-signature file shared with GithubScanner.
-
-Output: one entry per URL (`url`, `subdomains`, `endpoints`, `parameters`, `cloud_buckets`,
-`npm_packages`, `source_files`, `secret_matches`). With `-only secrets` the output is grouped
-by secret instead: each distinct `(pattern, value)` appears once with a `urls` array of every
-file it was found in, and files without a secret are left out.
-
-Requests to the target follow the [traffic policy](#target-traffic-policy-all-tools) below.
-
-### Target traffic policy (all tools)
-Every request a tool sends **to the target** goes through one shared layer (`netx`), configured
-with environment variables. oneClick sets them from its flags; set them yourself when running
-a tool on its own:
-
-| variable | effect |
-|---|---|
-| `AUTOHUNTING_RATE` | maximum requests per second per host |
-| `AUTOHUNTING_HEADERS` | extra request headers, one `Name: value` per line (e.g. `X-Bug-Bounty: handle`) |
-| `AUTOHUNTING_UA` | User-Agent (default: a current browser's -- Go's own is blocked by many WAFs) |
-| `AUTOHUNTING_PROXY` | `http://`, `https://` or `socks5://` proxy, e.g. Burp |
-| `AUTOHUNTING_EXCLUDE` | file of out-of-scope hosts, `*.wildcards`, IPs and CIDRs: nothing is sent to them |
-| `AUTOHUNTING_RESOLVE` | file of `host ip` lines: connect to `ip` for `host` (reaches vhosts that have no DNS record) |
-
-Requests to third-party APIs (passive sources, registries) do not use this layer: they keep
-certificate verification on and never receive the target headers.
-
-### oneClick (one command recon pipeline)
-Runs the whole recon process with a single command, builds every stage on what the previous
-ones learned, and reports how many results every source and method produced, so a silently
-broken source can't go unnoticed. The [flow poster](docs/poster/oneclick-flow.png) shows the
-stages and their dependencies on one page ([HTML version](docs/poster/oneclick-flow.html)).
-
-**One click, nothing missed:**
-```bash
-oneclick -d example.com -full
-```
 `-full` (alias `-all`) turns on every discovery technique: `-active -mutations -recursive
 -fuzz-subs -fuzz-urls -vhost -port-scan`. Each can still be tuned with its own flag. Without
-`-full` the run is fast and passive-first, and everything listed under "always on" below still
-runs. A polite, program-compliant full run looks like this:
+`-full` the run is fast and passive-first; the "always on" stages still run. A polite,
+program-compliant full run:
+
 ```bash
 oneclick -d example.com -full -rate 10 -H "X-Bug-Bounty: yourhandle" -exclude out-of-scope.txt
 ```
 
-**Install once, run from any folder.** From the repo root:
-```bash
-go install ./oneClick/cmd/oneclick
-```
-This puts an `oneclick` binary in Go's bin directory (`$(go env GOPATH)/bin`; make sure it is on
-your `PATH`). Results land in `./<target>_<timestamp>/` inside the folder you run it from. The
-sub-tools are compiled once into `<repo>/bin` on first use and reused; set `AUTOHUNTING_HOME`
-if you move the clone, or `AUTOHUNTING_BIN` to run from prebuilt binaries without Go installed.
-Without installing, `go run . <flags>` from `oneClick/cmd/oneclick` works the same.
+- **Where results go:** `./<target>_<timestamp>/` in the folder you run it from. **Open
+  `report.html` first.**
+- **Sub-tools** are compiled once into `<repo>/bin` on first use. Set `AUTOHUNTING_HOME` if you
+  move the clone, or `AUTOHUNTING_BIN` to run from prebuilt binaries without Go.
+- **Without installing:** `go run . <flags>` from `oneClick/cmd/oneclick` works the same.
+- **API keys, once:** copy the entries you have from `SubEnum/cmd/subenum/config.example.yaml`
+  into `SubEnum/cmd/subenum/config.yaml` (not tracked by git). URLEnum reads the same file. Keys
+  are removed from logs, errors and the stats report. `GITHUB_TOKEN` (for `-github-org`) and
+  `ONECLICK_NOTIFY_URL` (for notifications) come from the environment and are never written to
+  the run directory.
 
-**API keys -- configure once.** Copy the entries you have from
-`SubEnum/cmd/subenum/config.example.yaml` into `SubEnum/cmd/subenum/config.yaml` (not tracked by
-git). URLEnum reads the same file. Key values are removed from logs, error messages and the
-stats report. `GITHUB_TOKEN` (for `-github-org`) and `ONECLICK_NOTIFY_URL` (for notifications)
-come from the environment and are never written to the run directory.
+### How it works
 
-#### How it works
 SubEnum, URLEnum, jsAnalyzer and vhoster are run as separate programs (with a per-stage time
 limit: a tool that hangs is stopped and the run continues with what it wrote). DNS, port
 discovery, HTTP probing, the takeover check and all analysis run inside oneClick itself, on one
@@ -448,7 +99,8 @@ shared model of the target that is saved under `state/` as it grows. Consequence
   any tool sends to the target (HTTP clients, the headless browser, port and vhost probes).
   Requests to third-party APIs never carry the target headers.
 
-#### Pipeline
+### Pipeline
+
 | # | Stage | What it does | Main outputs |
 |---|---|---|---|
 | 1 | Subdomains | SubEnum: passive sources; with flags zone transfer, DNS brute-force, permutations, recursion below found subdomains. Wildcard zones are handled: names that only match the wildcard are kept when the web server answers them differently. | `subdomains.txt` |
@@ -473,7 +125,8 @@ Stages 3-6 and 9-14 always run. **Open `report.html` first**: findings sorted by
 verified secrets, nuclei results), a filterable host table with tags and screenshots, the
 secrets, and the per-source statistics.
 
-#### Flags
+### Flags
+
 ```text
 Targets and output
   -d <domain[,domain]>   target domain(s) = the scope        -f <file>   file of domains
@@ -527,7 +180,8 @@ one: `oneclick -d example.com -diff ./example.com_<previous> -notify <webhook>`.
 lists what appeared and disappeared per result file, and the notification carries the counts
 and the high-priority findings (never secret values).
 
-#### Results per source (`source_stats.txt`)
+### Results per source
+
 Every passive source and every active method reports:
 
 | column | meaning |
@@ -542,7 +196,8 @@ The table is printed at the end of the run, saved as `source_stats.txt` / `.json
 digest is printed right away. Sources that returned 0 results or failed are listed under
 `RETEST` with their last error (with any API key removed).
 
-#### Things to know
+### Things to know
+
 - `-verify-secrets` *uses* the keys it finds (read-only identity calls). Only enable it where
   the program allows that.
 - `-related` and the names in `tls_related_names.txt` are leads to check against the program's
@@ -554,11 +209,309 @@ digest is printed right away. Sources that returned 0 results or failed are list
 
 ---
 
-## 🤝 Contributing
+## The tools
 
-Contributions are welcome! If you'd like to add new enumeration modules, improve performance, or fix bugs, please open an issue or submit a pull request. Be sure to follow Go best practices (`go fmt`) and include tests where appropriate.
+Each tool works on its own. "oneClick" says where the pipeline uses it.
+
+**Discovery**
+
+| Tool | What it does | oneClick |
+|---|---|---|
+| [SubEnum](SubEnum) | Subdomains: passive sources, brute-force, permutations, recursion | stage 1 |
+| [DomEnum](DomEnum) | Other domains of the same company (crt.sh, WHOIS APIs) | `-related` |
+| [asn2cidr](asn2cidr) | ASN to IP ranges (CIDR) | |
+| [cidr2ips](cidr2ips) | IP ranges to single addresses | |
+| [dnsenum](dnsenum) | DNS records of hosts | |
+| [whois](whois) | WHOIS lookup: owner and registration data | |
+| [portScanner](portScanner) | Port scanner: top 100, ranges or all ports | stage 4 |
+| [vhosts](vhosts) (vhoster) | Hidden virtual hosts and origin servers behind a CDN | stage 7 |
+
+**Content**
+
+| Tool | What it does | oneClick |
+|---|---|---|
+| [URLEnum](URLEnum) | URLs: web archives, crawler, headless browser, path fuzzing | stage 9 |
+| [jsAnalyzer](jsAnalyzer) | Secrets, endpoints, params, buckets, npm names in JS and source maps | stage 10 |
+| [fuzzing](fuzzing) | HTTP path fuzzer that compares against a baseline | |
+
+**Secrets and supply chain**
+
+| Tool | What it does | oneClick |
+|---|---|---|
+| [GithubScanner](GithubScanner) (ghscan) | Secrets in an organization's GitHub repositories and commits | `-github-org` |
+| [DockerScanner](DockerScanner) (dockerhunter) | Secrets inside Docker images | |
+| [npm](npm) | Secrets inside an npm package's latest version | |
+| [s3](s3) | What an S3 bucket allows: listing, policy, ACL | |
+| [AI_Validator](AI_Validator) | AI service that tells whether a text is a real API key | |
+| [regex](regex) | Patterns for endpoints, parameters, emails, IPs | |
+
+**Testing**
+
+| Tool | What it does | oneClick |
+|---|---|---|
+| [jwt](jwt) | Decodes a JWT and tries to crack its HMAC secret | |
+| [nuclei](nuclei) | Runs nuclei templates by tag or ID and parses the results | |
+
+**Shared**
+
+| Tool | What it does | oneClick |
+|---|---|---|
+| [netx](netx) | One layer for every request to the target: rate, headers, proxy, scope | every stage |
+
+oneClick does DNS, HTTP probing, takeover checks, bucket and npm checks itself, and runs the
+`nuclei` binary directly for `-nuclei`.
+
+---
+
+## Using the tools on their own
+
+Click a tool to open its usage.
+
+<details>
+<summary><b>SubEnum: subdomains</b></summary>
+
+Enumerates subdomains. In `SubEnum/cmd/subenum`:
+```bash
+go run . -h
+go run . -i domains.txt -o subs.txt -stats stats.json                    # passive sources
+go run . -active -c 10 -i domains.txt -o subs.txt                        # + zone transfer
+go run . -mutations -c 20 -i domains.txt -o subs.txt                     # + permutation guessing
+go run . -w wordlist.txt -i domains.txt -o subs.txt                      # + DNS brute-force
+go run . -recursive -w wordlist.txt -i domains.txt -o subs.txt           # + enumerate below found subdomains
+```
+`-active` (zone transfer against every name server), `-mutations` (alterx permutations),
+`-w <wordlist>` (DNS brute-force) and `-recursive` (passive sources and brute-force again below
+the subdomains that were found; `-recursive-words`, `-recursive-max` bound it) are independent
+and combine freely. Things worth knowing:
+- **Wildcard zones.** A name that only matches the zone's wildcard is not thrown away: it is
+  requested over HTTP next to random sibling names and kept when the server answers it
+  differently. Dangling aliases (NXDOMAIN with a CNAME) are kept too -- they are the takeover
+  candidates.
+- **Results are written as the run goes** (`-o` is rewritten atomically after every step, and
+  DNS brute-force keeps names as they resolve), so an interrupted run keeps what it found. On
+  Ctrl+C or SIGTERM the names and the `-stats` report are written before exiting (code 130):
+  sources that were still running are listed as stopped, later steps as not reached. The exit
+  code is 1 only for a fatal problem (unreadable input/wordlist/config); a failed source is
+  recorded in `-stats` and the run continues.
+- **API keys** go in `config.yaml` next to the binary's source (template:
+  `config.example.yaml`), or in the directory named by the `F` environment variable. Key values
+  are removed from every log line, error and the stats file. Requests to the sources verify TLS
+  certificates (`SUBENUM_INSECURE_TLS=1` turns that off).
+
+</details>
+
+<details>
+<summary><b>URLEnum: URLs</b></summary>
+
+Enumerates URLs. In `URLEnum/cmd/URLEnum`:
+```bash
+go run . -i subs.txt -subs -o urls.txt -pc 20 -ac 50 -timeout 400 -active      # passive + crawl + headless
+go run . -i subs.txt -subs -o urls.txt -w wordlist.txt                          # + path fuzzing
+go run . -i subs.txt -subs -o urls.txt -scope roots.txt -seeds live.txt -stats stats.json -meta meta.jsonl
+go run . -seeds live.txt -scope roots.txt -no-passive -active -o urls.txt       # active methods only, given seeds
+```
+- **Passive sources**: Wayback Machine (paged with the resume key, so large sites are not cut
+  off), Common Crawl (the four most recent indexes), urlscan, AlienVault OTX, VirusTotal.
+  `-meta <file>` saves the capture timestamp, status and MIME type per archived URL.
+- **Always on for live hosts**: `robots.txt` and sitemaps (nested indexes included).
+- **`-active`**: a crawler (stays on the seed host, records every in-scope link and every
+  form as `action?field=&field=`; forms are never submitted) and a headless browser (one
+  browser, one tab per seed: every request the page makes is captured, POST bodies become
+  `url?name=&name=`).
+- **`-w <wordlist>`**: path fuzzing with a baseline per path shape (plain, dotfile, trailing
+  slash, extension) and a live control request for every hit; it stops on a run of 429/503
+  instead of hammering a host that is rate-limiting.
+- **`-scope <file>`** (root domains) limits every source and method; **`-seeds <file>`** takes
+  live base URLs (`http://host:8080`) from the caller instead of probing; **`-no-passive`** skips
+  the archives.
+- Results are written to `-o` as the run goes (atomic rewrite after every phase), URLs are
+  de-duplicated across scheme and across numeric/UUID path segments, and the exit code is 1 on
+  a fatal error. API keys never appear in logs or the stats file.
+- On Ctrl+C or SIGTERM the URLs and the `-stats` report are written before exiting (code 130):
+  sources still running are listed with what they had returned, later methods as not reached.
+- A passive source that fails 6 queries in a row without returning a single URL is given up on
+  for the rest of the run (and listed as failed), instead of costing one timeout per subdomain.
+- Passive enumeration takes a few minutes; active enumeration can take much longer -- give
+  headless browsing a reasonable `-timeout`.
+
+</details>
+
+<details>
+<summary><b>jsAnalyzer: JavaScript and source maps</b></summary>
+
+Analyzes JavaScript files (`.js`, `.mjs`, `.cjs`) and source maps (`.map`): secrets, endpoints,
+parameter names, cloud buckets, subdomains and npm package names.
+```bash
+go run . -i js.txt -o output.json -c 10 -timeout 60 -archive -sourcemaps
+```
+| flag | meaning |
+|---|---|
+| `-i <file>` | URLs to analyze, one per line (see `jsAnalyzer/GetJSOnlyCMD.txt` for a filter) |
+| `-o <file>` | results (JSON). Written while running (every 100 URLs or 60s) and replaced atomically, so an interrupt keeps what was done; `""` prints to stdout at the end |
+| `-only <list>` | any of `secrets,endpoints,params,cloud,subdomains,npm`; everything else is turned off |
+| `-archive` | when a file is gone from the live site, analyze its latest Wayback Machine copy. When the archive stops answering it is paused (5 minutes, doubling up to 1 hour) instead of being switched off for the rest of the run |
+| `-archive-max <n>` | at most n archive lookups per run (0 = no limit) |
+| `-failed <file>` | write the URLs that could not be fetched, with the reason and `permanent` (404, 410, 403, an HTML page instead of JS, a name that does not exist) or `transient` (timeout, 429, 5xx, connection reset): a caller can retry only the transient ones |
+| `-sourcemaps` | fetch each file's source map and analyze the original sources inside it |
+| `-verify` | check found tokens of supported types with one read-only identity call each (GitHub, GitLab, Slack, Stripe, SendGrid, DigitalOcean, npm, Telegram, Hugging Face). This *uses* the token: only where the program allows it |
+| `-patterns <file>` | extra secret signatures (YAML, same format as `runner/patterns/regexes.yaml`) |
+| `-c`, `-timeout` | concurrent workers; per-request timeout in seconds |
+
+Minified code is beautified before it is scanned, so every secret comes with the code around it
+(`context`), its `line`, where it was found (`source`: `live`, `archive` or `sourcemap`, plus
+`file` for source-map matches) and, when `-verify` ran, `verified` (`valid`, `invalid`,
+`error`). JWTs are decoded (`details`). Secret signatures are the built-in ones plus the
+signature file shared with GithubScanner.
+
+Output: one entry per URL (`url`, `subdomains`, `endpoints`, `parameters`, `cloud_buckets`,
+`npm_packages`, `source_files`, `secret_matches`). With `-only secrets` the output is grouped
+by secret instead: each distinct `(pattern, value)` appears once with a `urls` array of every
+file it was found in, and files without a secret are left out.
+
+Requests to the target follow the [traffic policy](#target-traffic-policy-all-tools) below.
+
+</details>
+
+<details>
+<summary><b>vhoster: virtual hosts and origin servers</b></summary>
+
+In `vhosts/cmd/vhoster`, two modes depending on whether `-targets` (alias `-ips`) is given:
+```bash
+# Mode 1: group known hosts by the IP(s) they resolve to
+go run . -hosts subs.txt -output vhostedSubs
+
+# Mode 2: ask chosen addresses for names -- finds hosts with NO DNS record, and origin
+# servers that answer for names that are publicly served through a CDN
+go run . -hosts candidates.txt -targets targets.txt -output vhostResults -concurrency 10
+```
+`targets.txt` has one target per line, optionally followed by the zones it should be asked
+about: `203.0.113.10 example.com,example.org`, `203.0.113.10:8443`, `https://203.0.113.10:8443`.
+`candidates.txt` holds full hostnames (`admin.example.com`); a candidate is only sent to targets
+of its zone. For every candidate the request goes to `scheme://<candidate>/` over a connection
+pinned to the target address, so the name is in the **TLS SNI as well as the Host header**
+(servers that route on SNI are invisible to Host-header-only fuzzing). A candidate is reported
+when its answer differs -- status, length beyond a tolerance, title or redirect target -- from
+what a random sibling name in the same zone gets *at that moment*, so a server that answers
+every unknown name the same way, or a WAF that starts blocking mid-scan, yields nothing.
+Outputs: `<output>.json` (target -> hosts), `<output>_403.json` (hosts with their own, distinct
+403) and `<output>_details.json` (base URL, status, length, title per hit). A target that fails
+30 times in a row is given up instead of stalling the run (`-target-concurrency` targets are
+scanned in parallel).
+
+</details>
+
+<details>
+<summary><b>portScanner: ports</b></summary>
+
+Performs TCP (or UDP) port scanning:
+```bash
+go run . -host-file subs.txt -host-threads 52 -threads 86 -output-file ports.txt -timeout 3       # top 100 ports (default)
+go run . -host example.com -all-ports -output-file ports.txt                                       # all 65535 ports
+go run . -host example.com -ports 80,443,8000-8100 -output-file ports.txt                           # specific ports/ranges
+```
+`-ports` (comma-separated ports and/or ranges, e.g. `80,443,1000-2000`) takes precedence over
+`-all-ports` if both are given; with neither, it scans `Top100Ports`, the built-in list of the
+100 most commonly open ports.
+Open ports are appended to `-output-file` as they are found (Ctrl+C keeps them). The scanner
+itself is the importable package `portScanner/scan` (`scan.Run(ctx, hosts, opts)`), which is
+what oneClick calls in-process.
+
+</details>
+
+<details>
+<summary><b>DomEnum: related domains</b></summary>
+
+Enumerate all domains related to a company by name (passive or active). From `DomEnum/cmd/DomEnum`:
+```bash
+go run . -h
+go run . -q Swisscom -o swisscomDomains.txt                # passive
+go run . -q Swisscom -o swisscomDomains.txt -active       # passive + active
+go run . -q Swisscom -o swisscomDomains.txt -active -t 60 # set timeout in seconds
+```
+Passive enumeration uses three sources:
+1. `crtsh` – no API key required.
+2. `whoisfreaks` – free with API key; results are paginated (50 domains per page). To fetch all pages automatically, modify `ro.CurrentPage >= 1` to `ro.TotalPages >= ro.TotalPages` in `whoisfreaks.go`. A paid plan removes rate limits.
+3. `whoisxmlapi` – paid.
+
+API keys go in `DomEnum/cmd/DomEnum/config.yaml` (copy [`config.example.yaml`](DomEnum/cmd/DomEnum/config.example.yaml); not tracked by git). Provide keys for `whoisfreaks` or `whoisxmlapi` to enable those sources.
+
+</details>
+
+<details>
+<summary><b>dnsenum: DNS records</b></summary>
+
+Checks DNS records (A, AAAA, CNAME, etc.) for a target:
+```bash
+go run .
+# or display help
+go run ./main.go -h
+```
+
+</details>
+
+<details>
+<summary><b>asn2cidr and cidr2ips: address ranges</b></summary>
+
+**asn2cidr** Converts autonomous system numbers (ASNs) into CIDR ranges. Navigate to the `asn2cidr` directory and run:
+```bash
+./asnmap -asn AS32934   # ASN for Facebook
+```
+
+**cidr2ips** Transforms a list of CIDR blocks into individual IP addresses. Place your CIDRs in a `list.txt` file and run:
+```bash
+cat list.txt | go run .
+```
+
+**Both together** Combine both modules by piping output from `asn2cidr` into `cidr2ips`:
+```bash
+./asn2cidr/asnmap -asn AS32934 | go run .
+```
+Use `wc -l` to count the resulting IPs.
+
+</details>
+
+### Target traffic policy (all tools)
+
+Every request a tool sends **to the target** goes through one shared layer (`netx`), configured
+with environment variables. oneClick sets them from its flags; set them yourself when running
+a tool on its own:
+
+| variable | effect |
+|---|---|
+| `AUTOHUNTING_RATE` | maximum requests per second per host |
+| `AUTOHUNTING_HEADERS` | extra request headers, one `Name: value` per line (e.g. `X-Bug-Bounty: handle`) |
+| `AUTOHUNTING_UA` | User-Agent (default: a current browser's -- Go's own is blocked by many WAFs) |
+| `AUTOHUNTING_PROXY` | `http://`, `https://` or `socks5://` proxy, e.g. Burp |
+| `AUTOHUNTING_EXCLUDE` | file of out-of-scope hosts, `*.wildcards`, IPs and CIDRs: nothing is sent to them |
+| `AUTOHUNTING_RESOLVE` | file of `host ip` lines: connect to `ip` for `host` (reaches vhosts that have no DNS record) |
+
+Requests to third-party APIs (passive sources, registries) do not use this layer: they keep
+certificate verification on and never receive the target headers.
+
+---
+
+## Contributing
+
+Contributions are welcome! To add a module, improve performance or fix a bug, open an issue or a
+pull request. Follow Go best practices (`go fmt`) and include tests where it makes sense.
+
+The code follows the patterns in the [Go Syntax & Notes](https://github.com/noureldinSAF/GoLearning)
+repository: goroutines, HTTP clients and parsing for recon.
 
 ## Disclaimer
 
-This project is intended for educational and authorized security testing only.
-Do not use these tools against systems without proper permission.
+This project is for educational use and authorized security testing only.
+Do not use these tools against systems without permission.
+
+## License
+
+AutoHunting is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE).
+
+- **Allowed:** personal use, research, learning, hobby projects, and use by non-profits,
+  schools and public institutions. You may change and share it under the
+  same license.
+- **Not allowed:** any commercial use. That includes selling it, offering it as a paid service,
+  or using it in a company's work.
+
+For commercial use, ask the author for a separate license. Third-party libraries and data used
+by the tools keep their own licenses.
