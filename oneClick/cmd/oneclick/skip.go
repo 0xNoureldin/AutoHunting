@@ -2,8 +2,10 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -39,7 +41,15 @@ type stageControl struct {
 	cancel context.CancelCauseFunc
 	key    string
 	title  string
+	// gen changes with every stage, so a watcher can tell when the stage
+	// it watches has ended.
+	gen int
+	// noticeEvery is how often a skipped stage that is still wrapping up
+	// says what it is waiting for (0: skipNoticeEvery).
+	noticeEvery time.Duration
 }
+
+const skipNoticeEvery = 10 * time.Second
 
 // beginStage gives the stage that starts now a context of its own.
 func (p *pipeline) beginStage(key, title string) {
@@ -50,6 +60,19 @@ func (p *pipeline) beginStage(key, title string) {
 	}
 	p.ctl.ctx, p.ctl.cancel = context.WithCancelCause(p.ctx)
 	p.ctl.key, p.ctl.title = key, title
+	p.ctl.gen++
+}
+
+// endStages is called when the last stage is over: from then on there is
+// nothing to skip.
+func (p *pipeline) endStages() {
+	p.ctl.mu.Lock()
+	defer p.ctl.mu.Unlock()
+	if p.ctl.cancel != nil {
+		p.ctl.cancel(nil)
+	}
+	p.ctl.ctx, p.ctl.cancel = nil, nil
+	p.ctl.gen++
 }
 
 // sctx is the context of the running stage: done when the run is
@@ -76,22 +99,67 @@ func (p *pipeline) stopping() bool { return p.sctx().Err() != nil }
 // as far as the run is concerned: it finished, or the user skipped it.
 func okRC(rc int) bool { return rc == 0 || rc == exitSkipped }
 
-// requestSkip skips the running stage. It returns false when there is
-// nothing to skip.
+// requestSkip skips the running stage. Asked again while the skipped
+// stage is still wrapping up, it stops the stage's tool at once. It
+// returns false when there is nothing to skip.
 func (p *pipeline) requestSkip(from string) bool {
 	p.ctl.mu.Lock()
-	ctx, cancel, key, title := p.ctl.ctx, p.ctl.cancel, p.ctl.key, p.ctl.title
+	ctx, cancel, key, title, gen := p.ctl.ctx, p.ctl.cancel, p.ctl.key, p.ctl.title, p.ctl.gen
+	every := cmp.Or(p.ctl.noticeEvery, skipNoticeEvery)
 	p.ctl.mu.Unlock()
-	if ctx == nil || ctx.Err() != nil || p.ctx.Err() != nil {
+	if ctx == nil || p.ctx.Err() != nil {
 		warn("Nothing to skip right now")
 		return false
+	}
+	if ctx.Err() != nil {
+		if !errors.Is(context.Cause(ctx), errSkipped) {
+			warn("Nothing to skip right now")
+			return false
+		}
+		if name := p.tools.forceStop(); name != "" {
+			warn("Stopping %s at once (what it had not saved yet is lost)", name)
+		} else {
+			logf("still stopping %q: requests already sent are finishing (a few seconds each)", title)
+		}
+		return true
 	}
 	cancel(errSkipped)
 	if err := p.st.addSkipped(key); err != nil {
 		warn("Could not save resume state: %v", err)
 	}
-	warn("Skipping %q (requested from the %s): it stops now and keeps what it found; the run continues with the next stage", title, from)
+	what := "it stops now and keeps what it found"
+	if name := p.tools.running(); name != "" {
+		what = name + " is told to stop and save what it found"
+	}
+	warn("Skipping %q (requested from the %s): %s; the run continues with the next stage", title, from, what)
+	go p.watchSkip(gen, title, every)
 	return true
+}
+
+// watchSkip says what a skipped stage is still waiting for while it wraps
+// up, so a skip never looks ignored.
+func (p *pipeline) watchSkip(gen int, title string, every time.Duration) {
+	start := time.Now()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-t.C:
+		}
+		p.ctl.mu.Lock()
+		same := p.ctl.gen == gen
+		p.ctl.mu.Unlock()
+		if !same {
+			return
+		}
+		what := "requests already sent to finish and the stage to save what it found"
+		if name := p.tools.running(); name != "" {
+			what = fmt.Sprintf("%s to save what it found (it is stopped for good %ds after the skip)", name, int(stopGrace.Seconds()))
+		}
+		logf("still stopping %q after %s: waiting for %s; type s + Enter again to stop it at once", title, time.Since(start).Round(time.Second), what)
+	}
 }
 
 // watchSkipRequests reads commands from the terminal (s + Enter skips the
@@ -153,6 +221,7 @@ func (p *pipeline) readCommands(in io.Reader) {
 
 func printControls() {
 	logf("controls: s + Enter = skip the current stage (keeps what it found, the run goes on);")
+	logf("          s + Enter again while it stops = stop its tool at once (without saving);")
 	logf("          or create a file named %s in the output folder (same effect);", skipFileName)
 	logf("          Ctrl+C = stop the run (continue later with -resume); Ctrl+C twice = exit at once")
 }

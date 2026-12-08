@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -201,7 +202,7 @@ func TestTakeoverNotClaimableTargets(t *testing.T) {
 		{Host: "grow1.example.com", Chain: []string{"695-jjt-333.mktoweb.com"}, Dangling: true},
 		{Host: "app.example.com", Chain: []string{"gone-app.azurewebsites.net"}, Dangling: true},
 	}}
-	cands, dangling := checkTakeovers(in, 4)
+	cands, dangling := checkTakeovers(context.Background(), in, 4)
 	if len(cands) != 1 || !strings.Contains(cands[0], "azurewebsites") {
 		t.Errorf("candidates = %v; want only the Azure one", cands)
 	}

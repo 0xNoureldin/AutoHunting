@@ -61,6 +61,45 @@ type toolRunner struct {
 
 	mu    sync.Mutex
 	built map[string]string
+
+	// The tool running right now, so a second skip can stop it at once.
+	curMu   sync.Mutex
+	cur     *exec.Cmd
+	curName string
+}
+
+// track records the tool that is running (nil: none).
+func (t *toolRunner) track(name string, cmd *exec.Cmd) {
+	t.curMu.Lock()
+	t.cur, t.curName = cmd, name
+	t.curMu.Unlock()
+}
+
+// running returns the name of the tool that is running, or "".
+func (t *toolRunner) running() string {
+	if t == nil {
+		return ""
+	}
+	t.curMu.Lock()
+	defer t.curMu.Unlock()
+	return t.curName
+}
+
+// forceStop kills the running tool and its children at once, without the
+// grace period a stop normally leaves it to save. It returns the tool's
+// name, or "" when no tool is running.
+func (t *toolRunner) forceStop() string {
+	if t == nil {
+		return ""
+	}
+	t.curMu.Lock()
+	cmd, name := t.cur, t.curName
+	t.curMu.Unlock()
+	if cmd == nil {
+		return ""
+	}
+	killProcGroup(cmd)
+	return name
 }
 
 func newToolRunner(ctx context.Context, repoRoot string, log io.Writer, live bool, maxTime time.Duration) *toolRunner {
@@ -172,7 +211,12 @@ func (t *toolRunner) execute(name, bin, dir string, args []string, extraEnv ...s
 	cmd.WaitDelay = stopGrace
 
 	start := time.Now()
-	err := cmd.Run()
+	err := cmd.Start()
+	if err == nil {
+		t.track(name, cmd)
+		err = cmd.Wait()
+		t.track("", nil)
+	}
 	if err != nil && ctx.Err() != nil {
 		killProcGroup(cmd)
 	}

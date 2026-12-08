@@ -46,6 +46,7 @@ func (p *pipeline) run() int {
 			p.refreshCategories()
 		}
 	}
+	p.endStages()
 	if p.interrupted() {
 		return 130
 	}
@@ -272,7 +273,7 @@ func (p *pipeline) stageTakeover() {
 
 func (p *pipeline) takeoverCheck(verbose bool) {
 	start := time.Now()
-	candidates, dangling := checkTakeovers(takeoverInput{DNS: p.sortedDNS(), Probes: p.sortedProbes(), Zones: p.zones, Resolver: p.resolver}, p.cfg.Concurrency)
+	candidates, dangling := checkTakeovers(p.sctx(), takeoverInput{DNS: p.sortedDNS(), Probes: p.sortedProbes(), Zones: p.zones, Resolver: p.resolver}, p.cfg.Concurrency)
 	_ = writeLines(p.path("takeovers.txt"), candidates)
 	_ = writeLines(p.path("dangling_cnames.txt"), dangling)
 	p.sum.takeovers, p.sum.dangling = len(candidates), len(dangling)

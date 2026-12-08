@@ -425,7 +425,10 @@ shared model of the target that is saved under `state/` as it grows. Consequence
 - **Skip a stage that takes too long.** Type `s` and Enter in the terminal (or create a file
   named `SKIP` in the output folder) and the running stage stops, keeps everything it found so
   far, and the run continues with the next stage. A skipped stage counts as done (it is not run
-  again on `-resume`) and is listed in `SUMMARY.txt`. `h` and Enter prints the controls.
+  again on `-resume`) and is listed in `SUMMARY.txt`. A tool gets up to 90 seconds to save
+  what it found, and the run says every 10 seconds what it is waiting for; `s` and Enter again
+  stops the tool at once. `h` and Enter prints the controls. The banner at the start shows a
+  `controls` line: a run started without it is an older version that ignores `s`.
 - **Interruptions don't corrupt results.** Every file oneClick and its tools write is written
   to a temporary file and renamed over the old one, so a crash, Ctrl+C or power loss leaves
   either the old or the new version, never half a file. Tools are stopped gracefully (on
@@ -508,6 +511,7 @@ Performance and output
 
 While it runs
   s + Enter              skip the running stage (keeps its results); or create a file named SKIP in the output folder
+  s + Enter again        while it stops: stop its tool at once (without the 90s to save)
   Ctrl+C                 stop and save (continue with -resume <dir>); twice = exit at once
 ```
 `oneclick -h` prints the full description of every flag.

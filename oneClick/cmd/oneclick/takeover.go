@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -333,7 +334,9 @@ type takeoverInput struct {
 
 // checkTakeovers returns the takeover candidates (takeovers.txt) and every
 // dangling CNAME, known service or not (dangling_cnames.txt).
-func checkTakeovers(in takeoverInput, concurrency int) (candidates, dangling []string) {
+// A done ctx (the stage was skipped) stops it from starting more lookups;
+// what was found so far is returned.
+func checkTakeovers(ctx context.Context, in takeoverInput, concurrency int) (candidates, dangling []string) {
 	r := in.Resolver
 	if r == nil {
 		r = newDNSResolver("")
@@ -357,8 +360,15 @@ func checkTakeovers(in takeoverInput, concurrency int) (candidates, dangling []s
 		mu.Unlock()
 	}
 	run := func(f func()) {
+		if ctx.Err() != nil {
+			return
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func() {
 			defer func() { <-sem; wg.Done() }()
 			f()

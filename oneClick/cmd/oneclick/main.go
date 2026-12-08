@@ -793,6 +793,7 @@ While it runs:
                              and the run continues with the next stage (a skipped stage is
                              not run again on -resume). Creating a file named SKIP in the
                              output folder does the same (for runs without a terminal).
+                             A tool gets up to 90s to save; s + Enter again stops it at once.
   Ctrl+C                     Stop the run; continue it later with -resume.
 
 What to open first:
