@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/noureldinSAF/AutoHunting/netx"
 	"github.com/noureldinSAF/AutoHunting/portScanner/scan"
 )
 
@@ -139,13 +140,71 @@ func (s *portState) sweep(ctx context.Context, ips []string, webPorts []int, con
 		if ctx.Err() == nil {
 			s.Swept[ip] = true
 		}
-		if ports := res[ip]; len(ports) > 0 {
+		ports := res[ip]
+		if cdnOfIP(ip) == "" && sweepLooksLikeTarpit(len(ports), len(webPorts)) {
+			s.Tarpit[ip] = true
+			s.Swept[ip] = true
+			continue
+		}
+		if len(ports) > 0 {
 			s.add(ip, ports...)
 			open += len(ports)
 			s.Swept[ip] = true
 		}
 	}
 	return len(todo), open
+}
+
+// sweepLooksLikeTarpit: an address that accepts a connection on two thirds
+// or more of a sweep of at least 10 web ports is answering for every port
+// (a firewall or tarpit), not running that many web servers.
+func sweepLooksLikeTarpit(found, swept int) bool {
+	return swept >= 10 && found*3 >= swept*2
+}
+
+// tarpitIPs returns the addresses whose port results are ignored.
+func (s *portState) tarpitIPs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return sortedKeys(s.Tarpit)
+}
+
+// fakeConnectProbes are addresses no host can have (the documentation
+// ranges of RFC 5737) on ports a firewall that answers for everything
+// would answer on. A TCP connect to one of them can only succeed when
+// something on the way -- a firewall, a VPN client, a proxy, an antivirus
+// -- completes the handshake itself, for every address and port. Port
+// discovery is meaningless on such a network: every port of every address
+// looks open.
+var fakeConnectProbes = []string{"192.0.2.1:81", "198.51.100.1:8000", "203.0.113.1:9443"}
+
+// selfTestDial is replaceable for tests.
+var selfTestDial = netx.DialContext
+
+// networkFakesConnects reports whether connects to addresses that cannot
+// exist succeed, and the first one that did.
+func networkFakesConnects(ctx context.Context, timeout time.Duration) (bool, string) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ch := make(chan string, len(fakeConnectProbes))
+	dial := selfTestDial // read once: the dials may outlive this call
+	for _, addr := range fakeConnectProbes {
+		go func(addr string) {
+			c, err := dial(ctx, "tcp", addr)
+			if err != nil {
+				ch <- ""
+				return
+			}
+			c.Close()
+			ch <- addr
+		}(addr)
+	}
+	for range fakeConnectProbes {
+		if addr := <-ch; addr != "" {
+			return true, addr
+		}
+	}
+	return false, ""
 }
 
 // tarpitOpenPortThreshold is how many open ports on a single address make

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -389,20 +390,16 @@ func readLines(path string) ([]string, error) {
 	return lines, scanner.Err()
 }
 
+// writeLines replaces path with lines, atomically (see writeAtomic).
 func writeLines(path string, lines []string) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	w := bufio.NewWriter(f)
-	for _, l := range lines {
-		if _, err := w.WriteString(l + "\n"); err != nil {
-			return err
+	return writeAtomic(path, func(w io.Writer) error {
+		for _, l := range lines {
+			if _, err := io.WriteString(w, l+"\n"); err != nil {
+				return err
+			}
 		}
-	}
-	return w.Flush()
+		return nil
+	})
 }
 
 func countNonEmptyLines(path string) int {

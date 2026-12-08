@@ -42,6 +42,11 @@ var toolDirs = map[string]string{
 // (the same code timeout(1) uses).
 const exitTimeout = 124
 
+// stopGrace is how long a stopped tool (Ctrl+C, a skipped stage, the
+// watchdog) gets to write what it has found before it is killed. URLEnum
+// may have hundreds of MB of URLs and their metadata to write.
+const stopGrace = 90 * time.Second
+
 type toolRunner struct {
 	repoRoot string
 	binDir   string
@@ -50,9 +55,51 @@ type toolRunner struct {
 	live     bool
 	maxTime  time.Duration
 	ctx      context.Context
+	// stageCtx, when set, returns the running stage's context: a tool run
+	// stops when its stage is skipped, not only when the run is cancelled.
+	stageCtx func() context.Context
 
 	mu    sync.Mutex
 	built map[string]string
+
+	// The tool running right now, so a second skip can stop it at once.
+	curMu   sync.Mutex
+	cur     *exec.Cmd
+	curName string
+}
+
+// track records the tool that is running (nil: none).
+func (t *toolRunner) track(name string, cmd *exec.Cmd) {
+	t.curMu.Lock()
+	t.cur, t.curName = cmd, name
+	t.curMu.Unlock()
+}
+
+// running returns the name of the tool that is running, or "".
+func (t *toolRunner) running() string {
+	if t == nil {
+		return ""
+	}
+	t.curMu.Lock()
+	defer t.curMu.Unlock()
+	return t.curName
+}
+
+// forceStop kills the running tool and its children at once, without the
+// grace period a stop normally leaves it to save. It returns the tool's
+// name, or "" when no tool is running.
+func (t *toolRunner) forceStop() string {
+	if t == nil {
+		return ""
+	}
+	t.curMu.Lock()
+	cmd, name := t.cur, t.curName
+	t.curMu.Unlock()
+	if cmd == nil {
+		return ""
+	}
+	killProcGroup(cmd)
+	return name
 }
 
 func newToolRunner(ctx context.Context, repoRoot string, log io.Writer, live bool, maxTime time.Duration) *toolRunner {
@@ -143,6 +190,9 @@ func (t *toolRunner) execute(name, bin, dir string, args []string, extraEnv ...s
 	fmt.Fprintf(t.log, "\n--- %s %s ---\n", name, strings.Join(args, " "))
 
 	ctx := t.ctx
+	if t.stageCtx != nil {
+		ctx = t.stageCtx()
+	}
 	var cancel context.CancelFunc = func() {}
 	if t.maxTime > 0 {
 		ctx, cancel = context.WithTimeout(ctx, t.maxTime)
@@ -158,10 +208,15 @@ func (t *toolRunner) execute(name, bin, dir string, args []string, extraEnv ...s
 	}
 	cmd.Stdout, cmd.Stderr = out, out
 	setProcGroup(cmd)
-	cmd.WaitDelay = 10 * time.Second
+	cmd.WaitDelay = stopGrace
 
 	start := time.Now()
-	err := cmd.Run()
+	err := cmd.Start()
+	if err == nil {
+		t.track(name, cmd)
+		err = cmd.Wait()
+		t.track("", nil)
+	}
 	if err != nil && ctx.Err() != nil {
 		killProcGroup(cmd)
 	}
@@ -169,6 +224,9 @@ func (t *toolRunner) execute(name, bin, dir string, args []string, extraEnv ...s
 		f.Flush()
 	}
 	switch {
+	case errors.Is(context.Cause(ctx), errSkipped):
+		fmt.Fprintf(t.log, "%s stopped after %s: the stage was skipped\n", name, time.Since(start).Round(time.Second))
+		return exitSkipped
 	case err == nil:
 		return 0
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
+	"golang.org/x/net/publicsuffix"
 )
 
 type Source struct{}
@@ -18,8 +19,26 @@ func (s *Source) RequiresAPIKey() bool {
 	return false
 }
 
+// isRegistrable reports whether name is a registrable domain (example.com,
+// example.co.uk), not one of its subdomains.
+func isRegistrable(name string) bool {
+	root, err := publicsuffix.EffectiveTLDPlusOne(name)
+	return err == nil && root == name
+}
+
 func (s *Source) Search(query string, client *http.Client) ([]string, error) {
 	var results []string
+
+	// shodan.io has a page per registrable domain only. Asked about a
+	// subdomain (recursive enumeration), it answered with the registrable
+	// domain's labels, which appended to the subdomain made hundreds of
+	// names that do not exist (www.api.example.com, mail.api.example.com,
+	// ...). The registrable domain's own query already lists every name
+	// shodan knows, deep ones included, so a subdomain is not looked up.
+	query = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(query)), ".")
+	if !isRegistrable(query) {
+		return nil, nil
+	}
 
 	url := fmt.Sprintf("https://www.shodan.io/domain/%s", query)
 	req, err := http.NewRequest(http.MethodGet, url, nil)
@@ -94,4 +113,3 @@ func (s *Source) Search(query string, client *http.Client) ([]string, error) {
 
 	return results, nil
 }
-

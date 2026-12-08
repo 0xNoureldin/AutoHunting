@@ -108,6 +108,12 @@ type probeTarget struct {
 
 // probeOptions tunes probeTargets.
 type probeOptions struct {
+	// Ctx, when set, stops the probe early: no new target is started once
+	// it is done (requests already sent finish, within the timeout).
+	Ctx context.Context
+	// OnDone, when set, is called (from several goroutines) for every
+	// target the probe got through, whether it answered or not.
+	OnDone         func(probeTarget)
 	Concurrency    int
 	TimeoutSeconds int
 	// Inspect, when set, is given every response body and returns the name
@@ -168,6 +174,11 @@ func probeTargets(targets []probeTarget, opts probeOptions) []probeResult {
 		wg  sync.WaitGroup
 		sem = make(chan struct{}, concurrency)
 	)
+	ctx := opts.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+dispatch:
 	for _, t := range targets {
 		t.Host = strings.ToLower(strings.TrimSpace(t.Host))
 		if t.Host == "" {
@@ -177,13 +188,24 @@ func probeTargets(targets []probeTarget, opts probeOptions) []probeResult {
 			continue
 		}
 		seen[t] = struct{}{}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break dispatch
+		}
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(t probeTarget) {
 			defer func() { <-sem; wg.Done() }()
 			for _, group := range t.candidateURLs() {
 				for _, u := range group {
-					r, ok := probeOne(client, follow, u, opts)
+					if ctx.Err() != nil {
+						return // skipped or interrupted: not done, probed again later
+					}
+					r, ok := probeOne(ctx, client, follow, u, opts)
 					if !ok {
 						continue
 					}
@@ -197,6 +219,11 @@ func probeTargets(targets []probeTarget, opts probeOptions) []probeResult {
 					mu.Unlock()
 					break
 				}
+			}
+			// A request cut short by a skip says nothing about the target:
+			// it only counts as probed when the probe ran to the end.
+			if opts.OnDone != nil && ctx.Err() == nil {
+				opts.OnDone(t)
 			}
 		}(t)
 	}
@@ -221,19 +248,19 @@ func probeHosts(hosts []string, concurrency, timeoutSeconds int) []probeResult {
 	return probeTargets(targets, probeOptions{Concurrency: concurrency, TimeoutSeconds: timeoutSeconds})
 }
 
-func probeOne(client, follow *http.Client, u string, opts probeOptions) (probeResult, bool) {
-	req, err := http.NewRequest(http.MethodGet, u+"/", nil)
-	if err != nil {
-		return probeResult{}, false
-	}
+func probeOne(ctx context.Context, client, follow *http.Client, u string, opts probeOptions) (probeResult, bool) {
 	remote := ""
-	req = req.WithContext(httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+	traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(ci httptrace.GotConnInfo) {
 			if ci.Conn != nil {
 				remote, _, _ = net.SplitHostPort(ci.Conn.RemoteAddr().String())
 			}
 		},
-	}))
+	})
+	req, err := http.NewRequestWithContext(traced, http.MethodGet, u+"/", nil)
+	if err != nil {
+		return probeResult{}, false
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return probeResult{}, false
@@ -268,7 +295,7 @@ func probeOne(client, follow *http.Client, u string, opts probeOptions) (probeRe
 
 	page, pageBody := req.URL, body
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 && r.Location != "" {
-		if freq, err := http.NewRequest(http.MethodGet, u+"/", nil); err == nil {
+		if freq, err := http.NewRequestWithContext(ctx, http.MethodGet, u+"/", nil); err == nil {
 			if fresp, err := follow.Do(freq); err == nil {
 				pageBody, _ = io.ReadAll(io.LimitReader(fresp.Body, probeBodyLimit))
 				fresp.Body.Close()
@@ -287,7 +314,7 @@ func probeOne(client, follow *http.Client, u string, opts probeOptions) (probeRe
 	}
 	r.Scripts = extractScripts(page, pageBody)
 	if opts.Favicons && resp.StatusCode < 500 {
-		r.FaviconHash = fetchFaviconHash(follow, page, pageBody)
+		r.FaviconHash = fetchFaviconHash(ctx, follow, page, pageBody)
 	}
 	return r, true
 }
@@ -377,7 +404,7 @@ var hrefRe = regexp.MustCompile(`(?is)\bhref\s*=\s*["']?([^"'\s>]+)`)
 
 // fetchFaviconHash downloads the page's favicon and returns its hash ("" if
 // there is none).
-func fetchFaviconHash(client *http.Client, page *url.URL, body []byte) string {
+func fetchFaviconHash(ctx context.Context, client *http.Client, page *url.URL, body []byte) string {
 	ref := "/favicon.ico"
 	if tag := iconLinkRe.Find(body); tag != nil {
 		if m := hrefRe.FindSubmatch(tag); m != nil {
@@ -395,7 +422,7 @@ func fetchFaviconHash(client *http.Client, page *url.URL, body []byte) string {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return ""
 	}
-	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return ""
 	}

@@ -56,13 +56,17 @@ type hostDNS struct {
 // resolver could not answer".
 type dnsResolver struct {
 	servers []string
+	source  string // where the servers came from, for the log
 	udp     *dns.Client
 	tcp     *dns.Client
 }
 
+// fallbackDNSServers are used when the system's servers cannot be found.
+var fallbackDNSServers = []string{"1.1.1.1:53", "8.8.8.8:53"}
+
 // newDNSResolver uses the given servers ("ip" or "ip:port", comma or
-// space separated) or, when empty, the ones in /etc/resolv.conf. With no
-// server at all (e.g. on Windows) lookups fall back to net.Resolver.
+// space separated) or, when empty, the system's (/etc/resolv.conf, or the
+// network adapters' on Windows), or failing that public resolvers.
 func newDNSResolver(custom string) *dnsResolver {
 	r := &dnsResolver{
 		udp: &dns.Client{Timeout: dnsLookupTimeout},
@@ -74,12 +78,13 @@ func newDNSResolver(custom string) *dnsResolver {
 		}
 		r.servers = append(r.servers, s)
 	}
+	r.source = "-resolvers"
 	if len(r.servers) == 0 {
-		if cfg, err := dns.ClientConfigFromFile("/etc/resolv.conf"); err == nil {
-			for _, s := range cfg.Servers {
-				r.servers = append(r.servers, net.JoinHostPort(s, cfg.Port))
-			}
-		}
+		r.servers, r.source = systemDNSServers()
+	}
+	if len(r.servers) == 0 {
+		r.source += ": none found, using public resolvers"
+		r.servers = append([]string(nil), fallbackDNSServers...)
 	}
 	return r
 }
@@ -238,6 +243,12 @@ func resolveAll(hosts []string, concurrency int) []hostDNS {
 }
 
 func (r *dnsResolver) resolveAll(hosts []string, concurrency int) []hostDNS {
+	return r.resolveAllCtx(context.Background(), hosts, concurrency)
+}
+
+// resolveAllCtx resolves hosts until ctx is done and returns the hosts it
+// got through (all of them unless ctx ended it early).
+func (r *dnsResolver) resolveAllCtx(ctx context.Context, hosts []string, concurrency int) []hostDNS {
 	seen := map[string]struct{}{}
 	var uniq []string
 	for _, h := range hosts {
@@ -255,18 +266,33 @@ func (r *dnsResolver) resolveAll(hosts []string, concurrency int) []hostDNS {
 		concurrency = dnsConcurrencyFloor
 	}
 
-	out := make([]hostDNS, len(uniq))
+	res := make([]hostDNS, len(uniq))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, concurrency)
+dispatch:
 	for i, h := range uniq {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break dispatch
+		}
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(i int, h string) {
 			defer func() { <-sem; wg.Done() }()
-			out[i] = r.resolve(h)
+			res[i] = r.resolve(h)
 		}(i, h)
 	}
 	wg.Wait()
+	out := res[:0]
+	for _, d := range res {
+		if d.Host != "" {
+			out = append(out, d)
+		}
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Host < out[j].Host })
 	return out
 }
@@ -516,11 +542,7 @@ func saveJSON(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeFileAtomic(path, data)
 }
 
 func loadJSON(path string, v any) error {

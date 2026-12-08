@@ -158,7 +158,8 @@ func TestArchiveFallback(t *testing.T) {
 	}
 }
 
-// After 5 consecutive archive failures the archive is not used again.
+// After 5 consecutive archive failures the archive is left alone (for a
+// cool-down; see TestArchiveCooldownEnds).
 func TestArchiveStopsAfterConsecutiveFailures(t *testing.T) {
 	live := httptest.NewServer(http.NotFoundHandler())
 	defer live.Close()

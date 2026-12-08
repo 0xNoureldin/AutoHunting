@@ -42,7 +42,11 @@ func (p *pipeline) run() int {
 			return 130
 		}
 		s()
+		if !p.interrupted() {
+			p.refreshCategories()
+		}
 	}
+	p.endStages()
 	if p.interrupted() {
 		return 130
 	}
@@ -60,7 +64,7 @@ func (p *pipeline) stageSubdomains() {
 	subsPath, inputPath := p.path("subdomains.txt"), p.path("input_domains.txt")
 	statsFile := filepath.Join(p.out, "stats", "subenum.json")
 	bruteforce := p.cfg.FuzzSubs && p.subsWordlist != ""
-	p.stage("Subdomain enumeration (passive sources%s)", subEnumExtras(p.cfg.Active, bruteforce, p.cfg.Mutations, p.cfg.Recursive))
+	p.stage("subdomains", "Subdomain enumeration (passive sources%s)", subEnumExtras(p.cfg.Active, bruteforce, p.cfg.Mutations, p.cfg.Recursive))
 	rc := 0
 	if p.st.Completed.Subdomains {
 		ok("Already completed (resumed), skipping")
@@ -102,12 +106,14 @@ func (p *pipeline) stageSubdomains() {
 		if err := mergeSanitizedHostsInScope(inputPath, subsPath, p.roots); err != nil {
 			fail("Could not merge subdomain results: %v", err)
 		}
-		if rc == 0 {
+		if okRC(rc) {
 			p.done(func(c *completedPhases) { c.Subdomains = true })
 		}
 	}
 	n := countNonEmptyLines(subsPath)
-	if rc != 0 {
+	if rc == exitSkipped {
+		ok("Skipped: continuing with the %d subdomain(s) found so far -> %s", n, subsPath)
+	} else if rc != 0 {
 		warn("SubEnum did not finish cleanly (exit code %d, see %s): continuing with the %d host(s) it found; -resume will run it again", rc, p.logPath, n)
 	} else {
 		ok("Found %d unique subdomain(s) -> %s", n, subsPath)
@@ -127,11 +133,11 @@ func (p *pipeline) stageSubdomains() {
 // record points at any more.
 func (p *pipeline) stageRanges() {
 	if p.cfg.ASN == "" && p.cfg.CIDR == "" {
-		p.stage("Address ranges -- off (give the target's -asn AS1234 or -cidr 198.51.100.0/24)")
+		p.stage("ranges", "Address ranges -- off (give the target's -asn AS1234 or -cidr 198.51.100.0/24)")
 		p.stats.skip("ranges", "address-ranges", "disabled (needs -asn or -cidr)")
 		return
 	}
-	p.stage("Address ranges (ASN -> prefixes -> live web servers -> certificate and PTR names)")
+	p.stage("ranges", "Address ranges (ASN -> prefixes -> live web servers -> certificate and PTR names)")
 	if p.st.Completed.Ranges {
 		ok("Already completed (resumed), skipping")
 		return
@@ -140,7 +146,7 @@ func (p *pipeline) stageRanges() {
 	var prefixes []string
 	var lookupErr error
 	for _, asn := range strings.FieldsFunc(p.cfg.ASN, func(c rune) bool { return c == ',' || c == ' ' }) {
-		pf, err := netrange.ASNPrefixes(p.ctx, asn)
+		pf, err := netrange.ASNPrefixes(p.sctx(), asn)
 		if err != nil {
 			lookupErr = fmt.Errorf("%s: %v", asn, err)
 			warn("Could not get the prefixes of %s: %v", asn, err)
@@ -163,9 +169,14 @@ func (p *pipeline) stageRanges() {
 			allowed = append(allowed, ip)
 		}
 	}
-	covered, open := p.ports.sweep(p.ctx, allowed, p.webPorts, max(p.cfg.Concurrency, 50))
+	if p.checkFakeConnects(); p.fakeConn {
+		warn("Finding web servers in the ranges needs port discovery, which this network fakes: skipped")
+		allowed = nil
+	}
+	covered, open := p.ports.sweep(p.sctx(), allowed, p.webPorts, max(p.cfg.Concurrency, 50))
 	_ = saveJSON(p.statePath("open_ports.json"), p.ports)
 	logf("swept %d address(es): %d open web port(s)", covered, open)
+	p.reportTarpits()
 
 	type found struct {
 		ip    string
@@ -184,13 +195,13 @@ func (p *pipeline) stageRanges() {
 		sem <- struct{}{}
 		go func(i int, ip string) {
 			defer func() { <-sem; done <- struct{}{} }()
-			names := netrange.PTR(p.ctx, ip)
+			names := netrange.PTR(p.sctx(), ip)
 			ports, _ := p.ports.httpPortsFor([]string{ip})
 			for _, port := range ports {
 				if port == 80 || port == 8080 || port == 8000 {
 					continue
 				}
-				if n, err := netrange.TLSNames(p.ctx, net.JoinHostPort(ip, strconv.Itoa(port)), 6*time.Second); err == nil {
+				if n, err := netrange.TLSNames(p.sctx(), net.JoinHostPort(ip, strconv.Itoa(port)), 6*time.Second); err == nil {
 					names = append(names, n...)
 				}
 			}
@@ -234,7 +245,7 @@ func (p *pipeline) registrationData() {
 	var lastErr error
 	got := 0
 	for _, root := range p.roots {
-		info, err := registrationLookup(p.ctx, root)
+		info, err := registrationLookup(p.sctx(), root)
 		lines = append(lines, "# "+root)
 		if err != nil {
 			lastErr = err
@@ -256,13 +267,13 @@ func (p *pipeline) registrationData() {
 // ---------------------------------------------------------------------
 
 func (p *pipeline) stageTakeover() {
-	p.stage("Takeover check (CNAME chains, unclaimed-service pages, dangling names, NS/MX)")
+	p.stage("takeover", "Takeover check (CNAME chains, unclaimed-service pages, dangling names, NS/MX)")
 	p.takeoverCheck(true)
 }
 
 func (p *pipeline) takeoverCheck(verbose bool) {
 	start := time.Now()
-	candidates, dangling := checkTakeovers(takeoverInput{DNS: p.sortedDNS(), Probes: p.sortedProbes(), Zones: p.zones, Resolver: p.resolver}, p.cfg.Concurrency)
+	candidates, dangling := checkTakeovers(p.sctx(), takeoverInput{DNS: p.sortedDNS(), Probes: p.sortedProbes(), Zones: p.zones, Resolver: p.resolver}, p.cfg.Concurrency)
 	_ = writeLines(p.path("takeovers.txt"), candidates)
 	_ = writeLines(p.path("dangling_cnames.txt"), dangling)
 	p.sum.takeovers, p.sum.dangling = len(candidates), len(dangling)
@@ -284,7 +295,7 @@ func (p *pipeline) takeoverCheck(verbose bool) {
 		line := d.Host + "  " + strings.Join(d.IPs, ",")
 		if checked < 200 {
 			checked++
-			if names := netrange.PTR(p.ctx, d.IPs[0]); len(names) > 0 {
+			if names := netrange.PTR(p.sctx(), d.IPs[0]); len(names) > 0 {
 				line += "  [ptr:" + names[0] + "]"
 				if isCloudPTR(names[0]) {
 					line += "  [cloud address: check for a dangling A record]"
@@ -338,11 +349,11 @@ func (p *pipeline) stageVhost() {
 		p.sum.vhosts, p.sum.vhost403, p.sum.origins = countNonEmptyLines(vhostSubsPath), countNonEmptyLines(vhost403Path), countNonEmptyLines(originsPath)
 	}()
 	if !p.cfg.Vhost {
-		p.stage("Virtual hosts and origin servers -- off (enable with -vhost or -full)")
+		p.stage("vhost", "Virtual hosts and origin servers -- off (enable with -vhost or -full)")
 		p.stats.skip("vhost", "vhost-fuzz", "disabled (needs -vhost or -full)")
 		return
 	}
-	p.stage("Virtual hosts and origin servers (Host/SNI fuzzing of the target's own addresses)")
+	p.stage("vhost", "Virtual hosts and origin servers (Host/SNI fuzzing of the target's own addresses)")
 	if p.st.Completed.Vhost {
 		ok("Already completed (resumed), skipping")
 		return
@@ -389,7 +400,7 @@ func (p *pipeline) stageVhost() {
 	})
 	p.toolRC["vhoster"] = rc
 	var vhErr error
-	if rc != 0 {
+	if !okRC(rc) {
 		vhErr = fmt.Errorf("vhoster exited with code %d (see oneclick.log)", rc)
 		warn("vhost discovery did not finish cleanly (see %s)", p.logPath)
 	}
@@ -460,7 +471,7 @@ func (p *pipeline) stageVhost() {
 		newHosts, newLive := p.hostRound(false)
 		logf("probed the new vhosts: %d host(s), %d live service(s)", newHosts, newLive)
 	}
-	if rc == 0 && !p.interrupted() {
+	if okRC(rc) && !p.interrupted() {
 		p.done(func(c *completedPhases) { c.Vhost = true })
 	}
 }
@@ -487,18 +498,18 @@ func (p *pipeline) stageAPIDiscovery() {
 		p.sum.apiSpecs, p.sum.apiEndpoints = countNonEmptyLines(specsPath), countNonEmptyLines(endpointsPath)
 	}()
 	if !p.cfg.Active {
-		p.stage("API discovery -- off (enable with -active or -full)")
+		p.stage("api", "API discovery -- off (enable with -active or -full)")
 		p.stats.skip("api", "api-docs", "disabled (needs -active or -full)")
 		return
 	}
-	p.stage("API discovery (OpenAPI/Swagger documents, GraphQL endpoints and introspection)")
+	p.stage("api", "API discovery (OpenAPI/Swagger documents, GraphQL endpoints and introspection)")
 	if p.st.Completed.APIDisc {
 		ok("Already completed (resumed), skipping")
 		return
 	}
 	start := time.Now()
 	bases := p.liveURLs()
-	findings := apidisc.Discover(p.ctx, bases, apidisc.Options{Concurrency: p.cfg.Concurrency, Timeout: 10 * time.Second})
+	findings := apidisc.Discover(p.sctx(), bases, apidisc.Options{Concurrency: p.cfg.Concurrency, Timeout: 10 * time.Second})
 	_ = saveJSON(p.path("api_docs.json"), findings)
 	var docs, endpoints, methods, foreign, params, graphql []string
 	for _, f := range findings {
@@ -551,21 +562,23 @@ func (p *pipeline) stageAPIDiscovery() {
 func (p *pipeline) stageURLs() {
 	urlsPath := p.path("urls.txt")
 	statsFile := filepath.Join(p.out, "stats", "urlenum.json")
-	p.stage("URL enumeration (wayback, commoncrawl, urlscan, OTX, VirusTotal, robots.txt, sitemap.xml%s)", urlEnumExtras(p.cfg.Active, p.urlsWordlist != ""))
+	p.stage("urls", "URL enumeration (wayback, commoncrawl, urlscan, OTX, VirusTotal, robots.txt, sitemap.xml%s)", urlEnumExtras(p.cfg.Active, p.urlsWordlist != ""))
 	rc := 0
 	if p.st.Completed.URLEnum {
 		ok("Already completed (resumed), skipping")
 	} else {
 		seeds := p.liveURLs()
 		rc = p.runURLEnum(seeds, p.path("subdomains.txt"), statsFile, true)
-		if rc == 0 {
+		if okRC(rc) {
 			p.done(func(c *completedPhases) { c.URLEnum = true })
 		}
 	}
 	touchFile(urlsPath)
 	p.mergeIntoURLs()
 	p.sum.urls = countNonEmptyLines(urlsPath)
-	if rc != 0 {
+	if rc == exitSkipped {
+		ok("Skipped: continuing with the %d URL(s) found so far -> %s", p.sum.urls, urlsPath)
+	} else if rc != 0 {
 		warn("URLEnum did not finish cleanly (exit code %d, see %s): continuing with %d known URL(s); -resume will run it again", rc, p.logPath, p.sum.urls)
 	} else {
 		ok("Found %d unique URL(s) -> %s", p.sum.urls, urlsPath)
@@ -613,9 +626,10 @@ func (p *pipeline) runURLEnum(seeds []string, hostsFile, statsFile string, passi
 	if _, err := mergeLinesInto(outFile, p.path("urls.txt")); err != nil {
 		warn("Could not merge URL results: %v", err)
 	}
-	// Remember which seeds have been enumerated.
+	// Remember which seeds have been enumerated (a skip counts: the user
+	// chose not to wait for them).
 	donePath := p.statePath("urlenum_seeds_done.txt")
-	if rc == 0 {
+	if okRC(rc) {
 		prev, _ := readLines(donePath)
 		_ = writeLines(donePath, uniqueSorted(append(prev, seeds...)))
 	}
@@ -664,7 +678,7 @@ func (p *pipeline) mergeIntoURLs() {
 // stageJS analyzes every JS file not analyzed yet and returns how many it
 // handed to jsAnalyzer.
 func (p *pipeline) stageJS() int {
-	p.stage("JS analysis (secrets, endpoints, parameters, cloud buckets, subdomains, npm packages, source maps)")
+	p.stage("js", "JS analysis (secrets, endpoints, parameters, cloud buckets, subdomains, npm packages, source maps)")
 	n := p.runJS()
 	p.reportJS()
 	return n
@@ -677,16 +691,19 @@ func (p *pipeline) runJS() int {
 		return 0
 	}
 	if _, err := os.Stat(analysisPath); err != nil {
-		_ = os.WriteFile(analysisPath, []byte("[]\n"), 0o644)
+		_ = writeFileAtomic(analysisPath, []byte("[]\n"))
 	}
 	all, _ := readLines(jsPath)
-	donePath := p.statePath("js_done.txt")
-	doneSet := map[string]struct{}{}
-	if lines, err := readLines(donePath); err == nil {
-		for _, l := range lines {
-			doneSet[l] = struct{}{}
-		}
+	// js_done: never handed to jsAnalyzer again (analyzed, failed for
+	// good, or set aside by a skip). js_ok: analyzed. js_retry: failed
+	// once in a way that may work later.
+	donePath, okPath, retryPath := p.statePath("js_done.txt"), p.statePath("js_ok.txt"), p.statePath("js_retry.txt")
+	doneSet := readSet(donePath)
+	okSet := readSet(okPath)
+	if _, err := os.Stat(okPath); err != nil {
+		okSet = readSet(donePath) // a run from before js_ok.txt: js_done held the analyzed files
 	}
+	retrySet := readSet(retryPath)
 	var todo []string
 	for _, u := range all {
 		if _, ok := doneSet[u]; !ok {
@@ -701,51 +718,204 @@ func (p *pipeline) runJS() int {
 		}
 		return 0
 	}
+
+	perTemplate, maxFiles := jsPerTemplate, maxJSFiles(p.cfg.MaxJS)
+	if p.cfg.JSAll {
+		perTemplate, maxFiles = 0, 0
+	}
+	sel := selectJS(todo, templateCounts(sortedKeys(okSet)), p.jsRank(), perTemplate, maxFiles)
+	defer p.writeJSLeftovers(all, okSet)
+	if len(sel.Duplicates)+len(sel.OverCap) > 0 {
+		logf("%d JS URL(s) not analyzed yet: analyzing %d -- %d are more versions of files already chosen (same path, another hash/version/query), %d are over the cap of %d per run (-max-js; -js-all analyzes everything); they are listed in %s",
+			len(todo), len(sel.Analyze), len(sel.Duplicates), len(sel.OverCap), maxFiles, p.path("js_not_analyzed.txt"))
+	}
+	if len(sel.Analyze) == 0 {
+		return 0
+	}
 	start := time.Now()
-	logf("Analyzing %d JS file(s)", len(todo))
-	todoPath, partPath := p.statePath("js_todo.txt"), p.statePath("js_part.json")
-	_ = writeLines(todoPath, todo)
+	logf("Analyzing %d JS file(s)", len(sel.Analyze))
+	todoPath, partPath, failedPath := p.statePath("js_todo.txt"), p.statePath("js_part.json"), p.statePath("js_failed_part.txt")
+	_ = writeLines(todoPath, sel.Analyze)
 	_ = os.Remove(partPath)
+	_ = os.Remove(failedPath)
 	args := []string{
 		"-i", todoPath,
 		"-o", partPath,
+		"-failed", failedPath,
 		"-only", "secrets,endpoints,params,cloud,subdomains,npm",
 		"-c", strconv.Itoa(p.cfg.Concurrency),
 		// A per-request timeout: the pipeline's "deep" timeout is a budget
 		// for whole stages, far too long to wait on one script.
 		"-timeout", strconv.Itoa(min(p.cfg.Timeout, 30)),
 		"-archive", "-sourcemaps",
+		"-archive-max", strconv.Itoa(jsArchiveBudget),
 	}
 	if p.cfg.VerifySecrets {
 		args = append(args, "-verify")
 	}
 	rc := p.tools.run("jsanalyzer", args)
 	p.toolRC["jsAnalyzer"] = max(p.toolRC["jsAnalyzer"], rc)
-	if rc != 0 {
+	switch {
+	case rc == exitSkipped:
+		ok("JS analysis skipped: keeping what was analyzed so far")
+	case rc != 0:
 		warn("jsAnalyzer did not finish cleanly (exit code %d, see %s)", rc, p.logPath)
 	}
-	// Merge what it produced and remember which files are done: all of
-	// them after a clean run, otherwise the ones it got results for.
 	analyzed, err := mergeJSONArrays(analysisPath, partPath)
 	if err != nil && rc == 0 {
 		warn("Could not read %s: %v", partPath, err)
 	}
-	if rc == 0 {
-		analyzed = todo
-	}
+	finished := map[string]struct{}{}
 	for _, u := range analyzed {
+		okSet[u] = struct{}{}
 		doneSet[u] = struct{}{}
+		finished[u] = struct{}{}
+	}
+	// Failures: a permanent one (404, not a script, never archived) is
+	// final; a transient one (timeout, 5xx, archive unavailable) gets one
+	// more try in the next run.
+	failed := readJSFailures(failedPath)
+	permanent, retried := 0, 0
+	for _, f := range failed {
+		finished[f.url] = struct{}{}
+		_, again := retrySet[f.url]
+		if f.kind == jsFailPermanent || again {
+			doneSet[f.url] = struct{}{}
+			delete(retrySet, f.url)
+			permanent++
+		} else {
+			retrySet[f.url] = struct{}{}
+			retried++
+		}
+	}
+	p.recordJSFailures(failed)
+	// Files the run did not get to: after a clean run there are none (but
+	// whatever jsAnalyzer dropped as invalid is done too); after a skip
+	// they are set aside; after a timeout or an interrupt they are tried
+	// again.
+	if rc == 0 || rc == exitSkipped {
+		for _, u := range sel.Analyze {
+			if _, ok := finished[u]; !ok {
+				doneSet[u] = struct{}{}
+			}
+		}
 	}
 	_ = writeLines(donePath, sortedKeys(doneSet))
+	_ = writeLines(okPath, sortedKeys(okSet))
+	_ = writeLines(retryPath, sortedKeys(retrySet))
+	if len(failed) > 0 {
+		logf("%d of %d file(s) could not be analyzed: %d for good (gone, not a script, never archived), %d will be tried once more in the next run -> %s",
+			len(failed), len(sel.Analyze), permanent, retried, p.path("js_failed.txt"))
+	}
 	var jsErr error
-	if rc != 0 {
+	if !okRC(rc) {
 		jsErr = fmt.Errorf("jsAnalyzer exited with code %d (see oneclick.log)", rc)
 	}
-	p.stats.set("js", "js-files", len(doneSet), time.Since(start), jsErr)
-	if rc == 0 && !p.interrupted() {
+	p.stats.set("js", "js-files", len(okSet), time.Since(start), jsErr)
+	if okRC(rc) && !p.interrupted() {
 		p.done(func(c *completedPhases) { c.Secrets = true })
 	}
-	return len(todo)
+	return len(sel.Analyze)
+}
+
+// jsArchiveBudget caps the archive lookups of one jsAnalyzer run: the
+// archive is asked at most once a second, so this is about an hour.
+const jsArchiveBudget = 3600
+
+// jsRank orders JS URLs for selectJS: a script the HTTP probe saw on a
+// live page first, then any file on a live host, then the rest (known only
+// from archives, often long gone).
+func (p *pipeline) jsRank() func(string) int {
+	scripts := readSet(p.path("probe_scripts.txt"))
+	live := map[string]bool{}
+	for _, r := range p.probes {
+		live[r.hostname()] = true
+	}
+	return func(raw string) int {
+		if _, ok := scripts[raw]; ok {
+			return 0
+		}
+		if u, err := url.Parse(raw); err == nil && live[strings.ToLower(u.Hostname())] {
+			return 1
+		}
+		return 2
+	}
+}
+
+// writeJSLeftovers lists the JS URLs that were not analyzed (yet): more
+// versions of analyzed files, files over the cap, files a skip set aside,
+// and files that failed.
+func (p *pipeline) writeJSLeftovers(all []string, okSet map[string]struct{}) {
+	var left []string
+	for _, u := range all {
+		if _, ok := okSet[u]; !ok {
+			left = append(left, u)
+		}
+	}
+	_ = writeLines(p.path("js_not_analyzed.txt"), left)
+}
+
+const (
+	jsFailPermanent = "permanent"
+	jsFailTransient = "transient"
+)
+
+type jsFailure struct{ kind, url, err string }
+
+// readJSFailures reads jsAnalyzer's -failed file.
+func readJSFailures(path string) []jsFailure {
+	lines, _ := readLines(path)
+	var out []jsFailure
+	for _, l := range lines {
+		f := strings.SplitN(l, "\t", 3)
+		if len(f) < 2 || f[1] == "" {
+			continue
+		}
+		e := jsFailure{kind: f[0], url: f[1]}
+		if len(f) == 3 {
+			e.err = f[2]
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// recordJSFailures merges failures into js_failed.txt (one line per URL,
+// the latest outcome).
+func (p *pipeline) recordJSFailures(failed []jsFailure) {
+	if len(failed) == 0 {
+		return
+	}
+	path := p.path("js_failed.txt")
+	byURL := map[string]string{}
+	if lines, err := readLines(path); err == nil {
+		for _, l := range lines {
+			if f := strings.SplitN(l, "\t", 3); len(f) >= 2 {
+				byURL[f[1]] = l
+			}
+		}
+	}
+	for _, f := range failed {
+		byURL[f.url] = f.kind + "\t" + f.url + "\t" + f.err
+	}
+	lines := make([]string, 0, len(byURL))
+	for _, u := range sortedKeys(byURL) {
+		lines = append(lines, byURL[u])
+	}
+	_ = writeLines(path, lines)
+}
+
+// readSet reads a file of lines into a set (empty when it does not exist).
+func readSet(path string) map[string]struct{} {
+	set := map[string]struct{}{}
+	if lines, err := readLines(path); err == nil {
+		for _, l := range lines {
+			if l = strings.TrimSpace(l); l != "" {
+				set[l] = struct{}{}
+			}
+		}
+	}
+	return set
 }
 
 // mergeJSONArrays appends the elements of the JSON array in src to the one
@@ -775,7 +945,7 @@ func mergeJSONArrays(dst, src string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return urls, os.WriteFile(dst, append(out, '\n'), 0o644)
+	return urls, writeFileAtomic(dst, append(out, '\n'))
 }
 
 // reportJS turns js_analysis.json into the JS deliverables.
@@ -790,7 +960,7 @@ func (p *pipeline) reportJS() {
 		secrets = []secretGroup{}
 	}
 	data, _ := json.MarshalIndent(secrets, "", "  ")
-	if err := os.WriteFile(p.path("secrets.json"), append(data, '\n'), 0o644); err != nil {
+	if err := writeFileAtomic(p.path("secrets.json"), append(data, '\n')); err != nil {
 		fail("Could not write %s: %v", p.path("secrets.json"), err)
 	}
 	_ = writeLines(p.path("js_endpoints.txt"), jsf.Endpoints)
@@ -857,10 +1027,10 @@ func (p *pipeline) reportJS() {
 // active URL methods on the new live services and analyzes the new JS
 // files -- until a round finds nothing new, or the round limit is reached.
 func (p *pipeline) stageFollowups() {
-	p.stage("Follow-up rounds for hosts found by later stages (up to %d)", p.cfg.Rounds)
+	p.stage("followups", "Follow-up rounds for hosts found by later stages (up to %d)", p.cfg.Rounds)
 	start := time.Now()
 	rounds := 0
-	for round := p.st.Completed.Followups; round < p.cfg.Rounds && !p.interrupted(); round++ {
+	for round := p.st.Completed.Followups; round < p.cfg.Rounds && !p.stopping(); round++ {
 		newHosts, newLive := p.hostRound(false)
 		doneSeeds := map[string]struct{}{}
 		if lines, err := readLines(p.statePath("urlenum_seeds_done.txt")); err == nil {
@@ -894,11 +1064,20 @@ func (p *pipeline) stageFollowups() {
 			p.mergeIntoURLs()
 			printToolStats(roundStats)
 		}
+		p.refreshCategories()
+		if p.stopping() {
+			break
+		}
 		p.runJS()
 		p.reportJS()
-		if rc == 0 && !p.interrupted() {
+		p.refreshCategories()
+		if okRC(rc) && !p.interrupted() {
 			p.done(func(c *completedPhases) { c.Followups = round + 1 })
 		}
+	}
+	if p.skipped() {
+		ok("Follow-up rounds skipped: keeping what they found so far")
+		p.done(func(c *completedPhases) { c.Followups = p.cfg.Rounds })
 	}
 	p.sum.followups = rounds
 	p.sum.urls = countNonEmptyLines(p.path("urls.txt"))
@@ -934,7 +1113,7 @@ func (p *pipeline) stageFollowups() {
 // ---------------------------------------------------------------------
 
 func (p *pipeline) stageChecks() {
-	p.stage("Cloud storage and package checks (bucket listing/ownership, unclaimed npm packages)")
+	p.stage("checks", "Cloud storage and package checks (bucket listing/ownership, unclaimed npm packages)")
 	start := time.Now()
 	refs := append([]string(nil), p.sum.js.Buckets...)
 	for _, d := range p.dns {
@@ -948,7 +1127,7 @@ func (p *pipeline) stageChecks() {
 	var bucketLines []string
 	open := 0
 	if len(refs) > 0 {
-		for _, b := range cloudcheck.CheckBuckets(p.ctx, refs, cloudcheck.Options{Concurrency: p.cfg.Concurrency, Timeout: 15 * time.Second}) {
+		for _, b := range cloudcheck.CheckBuckets(p.sctx(), refs, cloudcheck.Options{Concurrency: p.cfg.Concurrency, Timeout: 15 * time.Second}) {
 			line := fmt.Sprintf("[%s] %s %s  %s", b.Status, b.Provider, b.Name, b.URL)
 			if b.Detail != "" {
 				line += "  (" + b.Detail + ")"
@@ -978,7 +1157,7 @@ func (p *pipeline) stageChecks() {
 	npmStart := time.Now()
 	var npmLines []string
 	if len(p.sum.js.NpmPkgs) > 0 {
-		for _, pkg := range cloudcheck.CheckNpm(p.ctx, p.sum.js.NpmPkgs, cloudcheck.Options{Concurrency: 5, Timeout: 15 * time.Second}) {
+		for _, pkg := range cloudcheck.CheckNpm(p.sctx(), p.sum.js.NpmPkgs, cloudcheck.Options{Concurrency: 5, Timeout: 15 * time.Second}) {
 			if pkg.Status == "unclaimed" || pkg.Status == "scope-unclaimed" {
 				line := fmt.Sprintf("[%s] %s", pkg.Status, pkg.Name)
 				if pkg.Detail != "" {
@@ -1012,7 +1191,7 @@ func (p *pipeline) stageChecks() {
 // ---------------------------------------------------------------------
 
 func (p *pipeline) stageIntel() {
-	p.stage("URL intelligence (parameters, xss/ssrf/sqli/lfi/redirect/rce/idor candidates, sensitive files)")
+	p.stage("intel", "URL intelligence (parameters, xss/ssrf/sqli/lfi/redirect/rce/idor candidates, sensitive files)")
 	start := time.Now()
 	urls, _ := readLines(p.path("urls.txt"))
 	intel := analyzeURLs(urls)
@@ -1031,10 +1210,39 @@ func (p *pipeline) stageIntel() {
 func (p *pipeline) stageCategorize() {
 	// Always regenerated from the final subdomain and URL lists (cheap, and
 	// keeps the files in sync with whatever a resumed run added).
-	p.stage("Categorizing admin, dev/test and API targets")
+	p.stage("categorize", "Categorizing admin, dev/test and API targets")
 	adminPath, devPath, apiPath := p.path("admin.txt"), p.path("dev.txt"), p.path("api.txt")
-	p.sum.admin, p.sum.dev, p.sum.api = writeCategoryFiles(p.roots, p.path("subdomains.txt"), p.path("urls.txt"), adminPath, devPath, apiPath)
+	p.catSig = ""
+	p.refreshCategories()
 	ok("%d admin-looking host(s)/URL(s) -> %s", p.sum.admin, adminPath)
 	ok("%d dev/test/staging-looking host(s)/URL(s) -> %s", p.sum.dev, devPath)
 	ok("%d API host(s)/URL(s) -> %s", p.sum.api, apiPath)
+}
+
+// refreshCategories rewrites admin.txt, dev.txt and api.txt from the
+// current subdomain and URL lists, when either changed since the last
+// time. It runs after every stage that can add to them (and after each
+// follow-up round), so the files exist and are useful from the first
+// stage on -- not only once a run of many hours reaches the end.
+func (p *pipeline) refreshCategories() {
+	subsPath, urlsPath := p.path("subdomains.txt"), p.path("urls.txt")
+	sig := fileSignature(subsPath) + "|" + fileSignature(urlsPath)
+	if sig == p.catSig {
+		return
+	}
+	p.catSig = sig
+	before := [3]int{p.sum.admin, p.sum.dev, p.sum.api}
+	p.sum.admin, p.sum.dev, p.sum.api = writeCategoryFiles(p.roots, subsPath, urlsPath, p.path("admin.txt"), p.path("dev.txt"), p.path("api.txt"))
+	if now := [3]int{p.sum.admin, p.sum.dev, p.sum.api}; now != before && p.stageNo < p.stageTotal-1 {
+		logf("so far: %d admin, %d dev/test, %d API host(s)/URL(s) -> admin.txt, dev.txt, api.txt (kept up to date as the run goes)", now[0], now[1], now[2])
+	}
+}
+
+// fileSignature identifies a version of a file by its size and time.
+func fileSignature(path string) string {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "-"
+	}
+	return fmt.Sprintf("%d/%d", info.Size(), info.ModTime().UnixNano())
 }

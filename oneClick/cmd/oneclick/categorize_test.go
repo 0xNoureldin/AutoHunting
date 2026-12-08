@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -100,8 +101,8 @@ func TestCategorizeTargetsURLs(t *testing.T) {
 		// must NOT match
 		"https://www.example.com/blog/latest-news",
 		"https://www.example.com/products/devices",
-		"https://www.example.com/search?q=admin",                  // value, not a name
-		"https://www.example.com/landing?utm_source=testing",      // value, not a name
+		"https://www.example.com/search?q=admin",             // value, not a name
+		"https://www.example.com/landing?utm_source=testing", // value, not a name
 		"https://www.example.com/about",
 	}
 	admin, dev := categorizeTargets(roots, nil, urls)
@@ -176,11 +177,11 @@ func TestNormalizeRootAndInScope(t *testing.T) {
 	}
 	roots := []string{"example.com"}
 	for host, want := range map[string]bool{
-		"example.com":           true,
-		"a.example.com":         true,
-		"a.example.com:8443":    true,
-		"badexample.com":        false,
-		"example.com.evil.net":  false,
+		"example.com":          true,
+		"a.example.com":        true,
+		"a.example.com:8443":   true,
+		"badexample.com":       false,
+		"example.com.evil.net": false,
 	} {
 		if got := inScope(host, roots); got != want {
 			t.Errorf("inScope(%q) = %v, want %v", host, got, want)
@@ -293,5 +294,31 @@ func TestCategorizeOverlap(t *testing.T) {
 		!reflect.DeepEqual(out[1], []string{"dev-api.example.com"}) ||
 		!reflect.DeepEqual(out[2], []string{"admin-api.example.com", "dev-api.example.com"}) {
 		t.Errorf("got admin=%v dev=%v api=%v", out[0], out[1], out[2])
+	}
+}
+
+// admin.txt, dev.txt and api.txt exist from the first stage on and follow
+// the subdomain and URL lists as they grow.
+func TestRefreshCategoriesEarly(t *testing.T) {
+	out := t.TempDir()
+	p := &pipeline{out: out, roots: []string{"example.com"}, stageTotal: pipelineStages}
+	if err := writeLines(p.path("subdomains.txt"), []string{"www.example.com", "admin.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	p.refreshCategories()
+	if got, _ := readLines(p.path("admin.txt")); len(got) != 1 || got[0] != "admin.example.com" {
+		t.Fatalf("admin.txt = %v", got)
+	}
+	for _, name := range []string{"dev.txt", "api.txt"} {
+		if _, err := os.Stat(p.path(name)); err != nil {
+			t.Errorf("%s not written: %v", name, err)
+		}
+	}
+	if err := writeLines(p.path("urls.txt"), []string{"https://www.example.com/administrator/index.php"}); err != nil {
+		t.Fatal(err)
+	}
+	p.refreshCategories()
+	if got, _ := readLines(p.path("admin.txt")); len(got) != 2 || p.sum.admin != 2 {
+		t.Errorf("admin.txt after new URLs = %v (count %d)", got, p.sum.admin)
 	}
 }

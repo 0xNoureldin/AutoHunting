@@ -3,6 +3,7 @@ package dnsprobe
 import (
 	cryptorand "crypto/rand"
 	"encoding/hex"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -31,6 +32,11 @@ type ProbeResult struct {
 	// WildcardDangling narrows Wildcard: the wildcard answer itself is a
 	// dangling CNAME, so there is no address an HTTP check could talk to.
 	WildcardDangling bool
+	// Unanswered is set when no resolver answered at all (every one timed
+	// out or failed at the network level); Err is the last such error. The
+	// candidate's fate is unknown, not "dead".
+	Unanswered bool
+	Err        error
 	// Zone is the candidate's parent zone (set when Wildcard is).
 	Zone string
 }
@@ -265,9 +271,7 @@ func runDnsProbe(timeout int, host string, wc *wildcardCache) *ProbeResult {
 
 	result, resolver, err := lookup(host, timeout, nextResolverStart())
 	if result == nil {
-		if err != nil {
-			logify.Errorf("DNS probe for %s: every resolver failed, last error: %v", host, err)
-		}
+		pr.Unanswered, pr.Err = err != nil, err
 		return pr
 	}
 	if !hasAnswer(result) {
@@ -328,7 +332,6 @@ func ProbeStream(candidates []string, timeout int, concurrency int, onAlive func
 		concurrency = 1
 	}
 
-	semaphore := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	states := make([]uint8, len(candidates))
@@ -340,52 +343,81 @@ func ProbeStream(candidates []string, timeout int, concurrency int, onAlive func
 	// anything.
 	logify.Infof("Probing %d candidate(s) with concurrency %d", len(candidates), concurrency)
 
-	for i, candidate := range candidates {
-		// Acquire before spawning, so a mutation run producing hundreds of
-		// thousands of candidates doesn't park that many goroutines at once.
-		semaphore <- struct{}{}
-		wg.Add(1)
-		go func(i int, host string) {
-			defer func() {
-				<-semaphore
-				wg.Done()
-			}()
-
-			result := runDnsProbe(timeout, host, wc)
-			switch {
-			case len(result.Results) > 0 && result.Dangling:
-				target := strings.Join(result.Results[0].CNAMEs, " -> ")
-				logify.Infof("Discovered dangling CNAME (subdomain takeover candidate): %s -> %s (target does not exist)", host, target)
-				mu.Lock()
-				states[i] = stateAlive
-				if rep.Dangling == nil {
-					rep.Dangling = make(map[string]string)
-				}
-				rep.Dangling[host] = target
-				mu.Unlock()
-				if onAlive != nil {
-					onAlive(host)
-				}
-			case len(result.Results) > 0:
-				logify.Infof("Discovered alive subdomain: %s", host)
-				mu.Lock()
-				states[i] = stateAlive
-				mu.Unlock()
-				if onAlive != nil {
-					onAlive(host)
-				}
-			case result.Wildcard:
-				mu.Lock()
-				rep.WildcardTotal++
-				if !result.WildcardDangling {
-					states[i] = stateWildcard
-				}
-				mu.Unlock()
+	var unanswered []int
+	probe := func(i int, host string, last bool) {
+		result := runDnsProbe(timeout, host, wc)
+		switch {
+		case result.Unanswered && !last:
+			mu.Lock()
+			unanswered = append(unanswered, i)
+			mu.Unlock()
+			return
+		case result.Unanswered:
+			logify.Errorf("DNS probe for %s: no resolver answered (asked twice), last error: %v", host, result.Err)
+			return
+		}
+		switch {
+		case len(result.Results) > 0 && result.Dangling:
+			target := strings.Join(result.Results[0].CNAMEs, " -> ")
+			logify.Infof("Discovered dangling CNAME (subdomain takeover candidate): %s -> %s (target does not exist)", host, target)
+			mu.Lock()
+			states[i] = stateAlive
+			if rep.Dangling == nil {
+				rep.Dangling = make(map[string]string)
 			}
-		}(i, candidate)
+			rep.Dangling[host] = target
+			mu.Unlock()
+			if onAlive != nil {
+				onAlive(host)
+			}
+		case len(result.Results) > 0:
+			logify.Infof("Discovered alive subdomain: %s", host)
+			mu.Lock()
+			states[i] = stateAlive
+			mu.Unlock()
+			if onAlive != nil {
+				onAlive(host)
+			}
+		case result.Wildcard:
+			mu.Lock()
+			rep.WildcardTotal++
+			if !result.WildcardDangling {
+				states[i] = stateWildcard
+			}
+			mu.Unlock()
+		}
 	}
-
-	wg.Wait()
+	run := func(indexes []int, concurrency int, last bool) {
+		sem := make(chan struct{}, concurrency)
+		for _, i := range indexes {
+			// Acquire before spawning, so a mutation run producing hundreds
+			// of thousands of candidates doesn't park that many goroutines.
+			sem <- struct{}{}
+			wg.Add(1)
+			go func(i int) {
+				defer func() {
+					<-sem
+					wg.Done()
+				}()
+				probe(i, candidates[i], last)
+			}(i)
+		}
+		wg.Wait()
+	}
+	all := make([]int, len(candidates))
+	for i := range all {
+		all[i] = i
+	}
+	run(all, concurrency, false)
+	// Candidates no resolver answered (a burst of timeouts when the
+	// network or the resolvers are saturated) are not dead, only unknown:
+	// they are asked once more, more slowly, instead of being dropped.
+	if len(unanswered) > 0 {
+		retry := slices.Clone(unanswered)
+		sort.Ints(retry)
+		logify.Infof("%d candidate(s) got no answer from any resolver (timeouts): asking them again at a quarter of the concurrency", len(retry))
+		run(retry, max(concurrency/4, 1), true)
+	}
 
 	seen := make(map[string]struct{})
 	dropped := 0

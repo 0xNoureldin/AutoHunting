@@ -160,17 +160,25 @@ func looksLikeHTML(body []byte) bool {
 // ---------------------------------------------------------------------
 
 const (
-	archiveConcurrency = 2
-	archiveMaxFailures = 5
-	defaultArchiveGap  = time.Second
+	archiveConcurrency     = 2
+	archiveMaxFailures     = 5
+	defaultArchiveGap      = time.Second
+	defaultArchiveCooldown = 5 * time.Minute
+	maxArchiveCooldown     = time.Hour
 )
 
-var errArchiveDisabled = errors.New("archive disabled for this run after repeated failures")
+var (
+	errArchivePaused = errors.New("archive paused after repeated failures")
+	errArchiveBudget = errors.New("archive request budget of this run used up (-archive-max)")
+)
 
 // archiveFetcher reads the Wayback copy of files that are dead on the
 // target. It is polite to the archive -- at most archiveConcurrency
-// requests in flight, started at least pause apart -- and gives up on it
-// for the rest of the run after archiveMaxFailures consecutive failures.
+// requests in flight, started at least pause apart -- and leaves it alone
+// for a cool-down after archiveMaxFailures consecutive failures (5
+// minutes, then twice as long each time it trips again, at most an hour).
+// A short outage or a DNS hiccup no longer switches the archive off for
+// the rest of a run that can last many hours.
 //
 // A failure is the archive not answering properly: a network error, a
 // timeout, 429 or 5xx. "No capture of this URL" (404, or a captured error
@@ -178,15 +186,21 @@ var errArchiveDisabled = errors.New("archive disabled for this run after repeate
 // that were simply never archived must not switch the archive off for the
 // files that were.
 type archiveFetcher struct {
-	client *http.Client
-	base   string
-	pause  time.Duration
-	slots  chan struct{}
+	client   *http.Client
+	base     string
+	pause    time.Duration
+	cooldown time.Duration
+	max      int
+	slots    chan struct{}
 
-	mu       sync.Mutex
-	next     time.Time
-	failures int
-	disabled bool
+	mu          sync.Mutex
+	next        time.Time
+	failures    int
+	trips       int
+	pausedUntil time.Time
+	used        int
+	budgetNoted bool
+	now         func() time.Time
 }
 
 func newArchiveFetcher(opts AnalyzeOptions) *archiveFetcher {
@@ -198,18 +212,41 @@ func newArchiveFetcher(opts AnalyzeOptions) *archiveFetcher {
 	if pause <= 0 {
 		pause = defaultArchiveGap
 	}
+	cooldown := opts.ArchiveCooldown
+	if cooldown <= 0 {
+		cooldown = defaultArchiveCooldown
+	}
 	return &archiveFetcher{
-		client: newPlainClient(opts.Timeout),
-		base:   base,
-		pause:  pause,
-		slots:  make(chan struct{}, archiveConcurrency),
+		client:   newPlainClient(opts.Timeout),
+		base:     base,
+		pause:    pause,
+		cooldown: cooldown,
+		max:      opts.ArchiveMax,
+		slots:    make(chan struct{}, archiveConcurrency),
+		now:      time.Now,
 	}
 }
 
+// isDisabled reports whether the archive is not being asked right now:
+// it is cooling down after failures, or the run's budget is used up.
 func (a *archiveFetcher) isDisabled() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.disabled
+	return a.unavailableLocked() != nil
+}
+
+func (a *archiveFetcher) unavailableLocked() error {
+	if a.max > 0 && a.used >= a.max {
+		if !a.budgetNoted {
+			a.budgetNoted = true
+			logify.Infof("archive: the %d archive request(s) allowed for this run are used up; dead files are no longer looked up there", a.max)
+		}
+		return errArchiveBudget
+	}
+	if a.now().Before(a.pausedUntil) {
+		return errArchivePaused
+	}
+	return nil
 }
 
 // archiveURL is the Wayback URL of rawURL's latest capture, original bytes.
@@ -221,8 +258,11 @@ func (a *archiveFetcher) archiveURL(rawURL string) string {
 }
 
 func (a *archiveFetcher) fetch(ctx context.Context, rawURL string, limit int64) (*fetched, error) {
-	if a.isDisabled() {
-		return nil, errArchiveDisabled
+	a.mu.Lock()
+	err := a.unavailableLocked()
+	a.mu.Unlock()
+	if err != nil {
+		return nil, err
 	}
 	select {
 	case a.slots <- struct{}{}:
@@ -232,11 +272,12 @@ func (a *archiveFetcher) fetch(ctx context.Context, rawURL string, limit int64) 
 	defer func() { <-a.slots }()
 
 	a.mu.Lock()
-	if a.disabled {
+	if err := a.unavailableLocked(); err != nil {
 		a.mu.Unlock()
-		return nil, errArchiveDisabled
+		return nil, err
 	}
-	now := time.Now()
+	a.used++
+	now := time.Now() // pacing runs on the real clock; a.now is the cool-down's
 	at := a.next
 	if at.Before(now) {
 		at = now
@@ -270,13 +311,17 @@ func (a *archiveFetcher) record(ctx context.Context, err error) {
 	defer a.mu.Unlock()
 	if !isArchiveFailure(err) {
 		a.failures = 0
+		a.trips = 0
 		return
 	}
 	a.failures++
-	if a.failures >= archiveMaxFailures && !a.disabled {
-		a.disabled = true
-		logify.Errorf("archive: %d consecutive failures (last: %v); not using the archive for the rest of this run",
-			a.failures, stripURLError(err))
+	if a.failures >= archiveMaxFailures && !a.now().Before(a.pausedUntil) {
+		wait := min(a.cooldown<<min(a.trips, 10), maxArchiveCooldown)
+		a.pausedUntil = a.now().Add(wait)
+		a.trips++
+		a.failures = 0
+		logify.Errorf("archive: %d consecutive failures (last: %v); leaving the archive alone for %s",
+			archiveMaxFailures, stripURLError(err), wait)
 	}
 }
 

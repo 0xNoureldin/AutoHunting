@@ -335,7 +335,9 @@ go run . -i js.txt -o output.json -c 10 -timeout 60 -archive -sourcemaps
 | `-i <file>` | URLs to analyze, one per line (see `jsAnalyzer/GetJSOnlyCMD.txt` for a filter) |
 | `-o <file>` | results (JSON). Written while running (every 100 URLs or 60s) and replaced atomically, so an interrupt keeps what was done; `""` prints to stdout at the end |
 | `-only <list>` | any of `secrets,endpoints,params,cloud,subdomains,npm`; everything else is turned off |
-| `-archive` | when a file is gone from the live site, analyze its latest Wayback Machine copy |
+| `-archive` | when a file is gone from the live site, analyze its latest Wayback Machine copy. When the archive stops answering it is paused (5 minutes, doubling up to 1 hour) instead of being switched off for the rest of the run |
+| `-archive-max <n>` | at most n archive lookups per run (0 = no limit) |
+| `-failed <file>` | write the URLs that could not be fetched, with the reason and `permanent` (404, 410, 403, an HTML page instead of JS, a name that does not exist) or `transient` (timeout, 429, 5xx, connection reset): a caller can retry only the transient ones |
 | `-sourcemaps` | fetch each file's source map and analyze the original sources inside it |
 | `-verify` | check found tokens of supported types with one read-only identity call each (GitHub, GitLab, Slack, Stripe, SendGrid, DigitalOcean, npm, Telegram, Hugging Face). This *uses* the token: only where the program allows it |
 | `-patterns <file>` | extra secret signatures (YAML, same format as `runner/patterns/regexes.yaml`) |
@@ -420,6 +422,19 @@ shared model of the target that is saved under `state/` as it grows. Consequence
   (and its headless browser), saves, and prints the resume command. A tool stopped by
   `-max-stage-time` still writes its results and per-source counts, so the report shows which
   source was slow.
+- **Skip a stage that takes too long.** Type `s` and Enter in the terminal (or create a file
+  named `SKIP` in the output folder) and the running stage stops, keeps everything it found so
+  far, and the run continues with the next stage. A skipped stage counts as done (it is not run
+  again on `-resume`) and is listed in `SUMMARY.txt`. A tool gets up to 90 seconds to save
+  what it found, and the run says every 10 seconds what it is waiting for; `s` and Enter again
+  stops the tool at once. `h` and Enter prints the controls. The banner at the start shows a
+  `controls` line: a run started without it is an older version that ignores `s`.
+- **Interruptions don't corrupt results.** Every file oneClick and its tools write is written
+  to a temporary file and renamed over the old one, so a crash, Ctrl+C or power loss leaves
+  either the old or the new version, never half a file. Tools are stopped gracefully (on
+  Windows with Ctrl+Break) and get 90 seconds to save before they are killed. Synced folders
+  (OneDrive, Dropbox, Google Drive, iCloud) can lock files while uploading: oneClick retries,
+  but warns at the start; prefer an output folder outside them (`-o C:\recon\target`).
 - **Scope is enforced everywhere.** The targets given with `-d`/`-f` are the scope: nothing
   outside them or their subdomains is resolved, probed or crawled. `-exclude` removes hosts,
   wildcards, IPs or CIDRs from it for every tool.
@@ -433,17 +448,17 @@ shared model of the target that is saved under `state/` as it grows. Consequence
 | 1 | Subdomains | SubEnum: passive sources; with flags zone transfer, DNS brute-force, permutations, recursion below found subdomains. Wildcard zones are handled: names that only match the wildcard are kept when the web server answers them differently. | `subdomains.txt` |
 | 2 | Address ranges (`-asn`, `-cidr`) | Sweeps the target's own prefixes for web servers and collects the names on their certificates and PTR records. | `range_hosts.txt`, `range_prefixes.txt` |
 | 3 | DNS | A/AAAA with the full CNAME chain, CDN detection, NXDOMAIN vs SERVFAIL vs dangling alias; zone records (NS, SOA, MX, TXT, CAA, DMARC) and registration data. SPF addresses are added as the target's own servers. | `resolved.txt`, `ips.txt`, `cnames.txt`, `unresolved.txt`, `dns_records.txt`, `whois.txt` |
-| 4 | Ports | Always: a sweep of 29 common web ports per address (so `:8080`, `:8443`, `:9000`... are found). With `-port-scan`: top 100 / `-ports` / `-all-ports` on the target's own addresses; CDN addresses and tarpits are skipped. | `ports.txt`, `ports_by_ip.txt` (ports other than 80/443/8080/8443; every open web port is in `live_hosts.txt`) |
+| 4 | Ports | Always: a sweep of 29 common web ports per address (so `:8080`, `:8443`, `:9000`... are found). With `-port-scan`: top 100 / `-ports` / `-all-ports` on the target's own addresses; CDN addresses and tarpits are skipped. Before the first sweep a self-test connects to addresses that cannot exist (RFC 5737): if that succeeds, something on your network (firewall, VPN, antivirus, proxy) answers every connection itself and port discovery is skipped with a warning, because every port would look open. Addresses that accept nearly every port are listed once in `tarpits.txt` and ignored. | `ports.txt`, `ports_by_ip.txt` (ports other than 80/443/8080/8443; every open web port is in `live_hosts.txt`), `tarpits.txt` |
 | 5 | HTTP probe | Every open web port of every host: status, title, server, technologies, redirect, certificate names, CSP hosts, favicon hash, body hash, `<script src>` URLs. Identical pages and shared favicons are grouped; generic WAF block pages are separated from real 403s. | `live_hosts.txt`, `http_probe.txt/.json`, `403.txt`, `403_generic.txt`, `favicons.txt`, `page_clusters.txt`, `tls_related_names.txt` |
 | 6 | Takeover check | Every hop of every CNAME chain against the can-i-take-over-xyz fingerprints (refreshed weekly, built-in fallback): unclaimed-service pages, dangling aliases, unregistered alias targets, broken NS delegations, NS/MX of the root domains. Also lists hosts that resolve to a cloud address where nothing answers. | `takeovers.txt`, `dangling_cnames.txt`, `no_web_service.txt` |
 | 7 | Vhosts / origins (`-vhost`) | Asks the target's **own** web servers (never a CDN's addresses) for names by Host header *and* SNI: wordlist names, stale names, and the names that sit behind a CDN. Finds hosts without a DNS record and origin servers that answer directly (CDN/WAF bypass, confirmed by comparing with the page served through the CDN). Found names are pinned to their address so every later stage can reach them. | `vhost_subdomains.txt`, `vhost_details.txt`, `vhost_403.txt`, `origin_ips.txt`, `resolve_overrides.txt` |
 | 8 | API discovery (`-active`) | OpenAPI/Swagger documents, doc pages, GraphQL (and introspection), OpenID configuration, WADL/WSDL, Spring actuators on every live service; endpoints and parameters are extracted from the documents. | `api_docs.txt/.json`, `api_endpoints.txt`, `api_methods.txt`, `api_params.txt`, `graphql.txt` |
 | 9 | URLs | URLEnum: Wayback Machine, Common Crawl, urlscan, OTX, VirusTotal, robots.txt, sitemaps on every live service (including non-standard ports); with `-active` crawling and a headless browser, with `-fuzz-urls` path fuzzing. | `urls.txt`, `urls_meta.jsonl` |
-| 10 | JS analysis | jsAnalyzer on every `.js/.mjs/.cjs` file and source map: secrets (with surrounding code), endpoints, parameters, cloud buckets, subdomains, npm packages; original sources recovered from source maps; archived copies of files that are gone. `-verify-secrets` checks keys against their API. | `secrets.json`, `js_endpoints.txt`, `js_params.txt`, `cloud_buckets.txt`, `npm_packages.txt`, `js_subdomains.txt`, `js_source_files.txt` |
+| 10 | JS analysis | jsAnalyzer on every `.js/.mjs/.cjs` file and source map: secrets (with surrounding code), endpoints, parameters, cloud buckets, subdomains, npm packages; original sources recovered from source maps; archived copies of files that are gone. `-verify-secrets` checks keys against their API. Big targets serve the same file under thousands of names (build hashes, cache busters, store ids, numbered CDN hosts): such versions are grouped and 2 per file are analyzed, the ones on live pages first, at most `-max-js` (20000) per run (`-js-all` analyzes everything). A file that is gone (404, 403, an HTML page) is not tried again; one that timed out is retried once. | `secrets.json`, `js_endpoints.txt`, `js_params.txt`, `cloud_buckets.txt`, `npm_packages.txt`, `js_subdomains.txt`, `js_source_files.txt`, `js_not_analyzed.txt`, `js_failed.txt` |
 | 11 | Follow-up rounds | Resolves, probes, enumerates and analyzes everything stages 5-10 discovered, until nothing new appears. | `unprocessed_hosts.txt` |
 | 12 | Checks | Every bucket reference (from JS and CNAMEs) for public listing / public ACL / non-existence; every npm package name for being unclaimed on the public registry (dependency confusion). | `cloud_buckets_checked.txt`, `npm_unclaimed.txt` |
 | 13 | URL intel | Parameters, gf-style candidates per vulnerability class (by parameter name *and* value shape), sensitive files, documents. | `params.txt`, `urls_with_params.txt`, `gf/*.txt`, `sensitive_files.txt`, `documents.txt` |
-| 14 | Categories | Admin, dev/test and API hosts and URLs. | `admin.txt`, `dev.txt`, `api.txt` |
+| 14 | Categories | Admin, dev/test and API hosts and URLs (admin, administrator, dashboard, backstage, internal, intranet, superadmin, panel, manage...). The files are written from the first stage on and updated after every stage, so they can be used while the run goes on; this stage writes the final version. | `admin.txt`, `dev.txt`, `api.txt` |
 | 15 | Extras | `-related` (other domains of the same owner: leads only, never tested), `-github-org` (secrets in public repositories), `-nuclei`, `-screenshots`. | `related_domains.txt`, `github_leaks.txt`, `nuclei_findings.txt`, `screenshots/` |
 | | Report | Everything on one page, the machine-readable inventory, the diff with a previous run, the notification. | `report.html`, `inventory.json/.jsonl`, `SUMMARY.txt`, `diff.txt/.json`, `source_stats.txt/.json` |
 
@@ -490,8 +505,14 @@ Performance and output
   -c <n>                 concurrency (default 10)
   -t / -ut <seconds>     request timeout / URL-enumeration timeout (60; 300 with deep flags)
   -max-stage-time <dur>  stop a tool after this long and continue (default 6h, 0 = no limit)
-  -resolvers <ip,ip>     DNS servers to use
+  -max-js <n>            JS files analyzed per run (default 20000, -1 = no limit); -js-all = every URL
+  -resolvers <ip,ip>     DNS servers to use (default: the system's, on Windows those of the network adapters)
   -live / -quiet-stages  stream the tools' output to the terminal / only banners and summaries
+
+While it runs
+  s + Enter              skip the running stage (keeps its results); or create a file named SKIP in the output folder
+  s + Enter again        while it stops: stop its tool at once (without the 90s to save)
+  Ctrl+C                 stop and save (continue with -resume <dir>); twice = exit at once
 ```
 `oneclick -h` prints the full description of every flag.
 
