@@ -5,6 +5,8 @@
 # ... and inside the package directory itself (go build from there).
 /oneClick/cmd/oneclick/oneclick
 /oneClick/cmd/oneclick/oneclick.exe
+/oneClick/oneclick
+/oneClick/oneclick.exe
 # On case-insensitive filesystems (Windows, macOS) "/oneclick" above also
 # matches the oneClick/ source directory, silently ignoring every new file
 # added there. Re-include the directory explicitly.
