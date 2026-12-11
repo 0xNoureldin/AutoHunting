@@ -488,6 +488,7 @@ func (p *pipeline) summaryRows() []summaryRow {
 		{"live web services", len(p.probes), "live_hosts.txt", true},
 		{"TAKEOVER leads", s.takeovers, "takeovers.txt", true},
 		{"NemesIIS (CVE-2026-142748)", s.iisVuln, "iis_nemesiis.txt", true},
+		{"CVE product findings", s.vulnFindings, "vuln_findings.txt", true},
 		{"dangling CNAMEs", s.dangling, "dangling_cnames.txt", false},
 		{"origin IPs (CDN bypass)", s.origins, "origin_ips.txt", true},
 		{"403 (distinct)", s.forbidden, "403.txt", false},
@@ -559,6 +560,7 @@ func (p *pipeline) findings() []report.Finding {
 	}
 	add("high", "takeover", "takeovers.txt", 50)
 	add("high", "iis-rce", "iis_nemesiis.txt", 50)
+	add("high", "cve-product", "vuln_findings.txt", 50)
 	for _, s := range p.sum.js.Secrets {
 		if s.Verified == "valid" {
 			where := ""

@@ -33,6 +33,7 @@ func (p *pipeline) run() int {
 		func() { p.hostRound(true); p.reportHostRound() },
 		p.stageTakeover,
 		p.stageIISCheck,
+		p.stageVulnChecks,
 		p.stageVhost,
 		p.stageAPIDiscovery,
 		p.stageURLs,
@@ -61,7 +62,7 @@ func (p *pipeline) run() int {
 }
 
 // pipelineStages is the number of stage banners a run prints.
-const pipelineStages = 16
+const pipelineStages = 17
 
 // ---------------------------------------------------------------------
 // 1. Subdomain enumeration (SubEnum)
@@ -383,6 +384,42 @@ func (p *pipeline) stageIISCheck() {
 		}
 	} else {
 		ok("No NemesIIS vulnerability found (%d IIS host(s) checked)", probed)
+	}
+}
+
+// ---------------------------------------------------------------------
+// CVE product checks (Drupal, GeoServer, WordPress, Roundcube, SharePoint, HFS)
+// ---------------------------------------------------------------------
+
+func (p *pipeline) stageVulnChecks() {
+	p.stage("vulnchecks", "CVE checks – Drupal, GeoServer, WordPress, Roundcube, SharePoint, Rejetto HFS")
+	start := time.Now()
+	probes := p.sortedProbes()
+	if len(probes) == 0 {
+		logf("No live hosts to check")
+		return
+	}
+
+	timeout := 15 * time.Second
+	findings := checkAllVulns(p.sctx(), probes, p.cfg.Concurrency, timeout)
+
+	var lines []string
+	for _, f := range findings {
+		lines = append(lines, f.line())
+	}
+	_ = writeLines(p.path("vuln_findings.txt"), lines)
+	p.sum.vulnFindings = len(findings)
+
+	p.stats.found("vulnchecks", "cve-products", len(findings), time.Since(start), nil)
+
+	if len(findings) > 0 {
+		fmt.Printf("%s[!!]%s %d CVE product finding(s) -> %s\n",
+			red, reset, len(findings), p.path("vuln_findings.txt"))
+		for _, f := range findings[:min(len(findings), 10)] {
+			fmt.Printf("     %s\n", f.line())
+		}
+	} else {
+		ok("No CVE product findings (%d host(s) checked for 6 products)", len(probes))
 	}
 }
 
