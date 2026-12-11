@@ -32,6 +32,7 @@ func (p *pipeline) run() int {
 		p.stageRanges,
 		func() { p.hostRound(true); p.reportHostRound() },
 		p.stageTakeover,
+		p.stageIISCheck,
 		p.stageVhost,
 		p.stageAPIDiscovery,
 		p.stageURLs,
@@ -60,7 +61,7 @@ func (p *pipeline) run() int {
 }
 
 // pipelineStages is the number of stage banners a run prints.
-const pipelineStages = 15
+const pipelineStages = 16
 
 // ---------------------------------------------------------------------
 // 1. Subdomain enumeration (SubEnum)
@@ -337,6 +338,52 @@ func isCloudPTR(name string) bool {
 		}
 	}
 	return false
+}
+
+// ---------------------------------------------------------------------
+// NemesIIS check (CVE-2026-142748)
+// ---------------------------------------------------------------------
+
+func (p *pipeline) stageIISCheck() {
+	p.stage("iischeck", "NemesIIS check (CVE-2026-142748 pre-auth RCE on IIS + ASP.NET Framework)")
+	start := time.Now()
+	probes := p.sortedProbes()
+	if len(probes) == 0 {
+		logf("No live hosts to check")
+		return
+	}
+
+	timeout := 15 * time.Second
+	results := checkNemesIIS(p.sctx(), probes, p.cfg.Concurrency, timeout)
+
+	var vulnLines []string
+	for _, r := range results {
+		if r.Vuln {
+			line := r.URL
+			if r.Host != "" {
+				line += "  [hostname:" + r.Host + "]"
+			}
+			vulnLines = append(vulnLines, line)
+		}
+	}
+	_ = writeLines(p.path("iis_nemesiis.txt"), vulnLines)
+	p.sum.iisVuln = len(vulnLines)
+
+	probed := 0
+	for range results {
+		probed++
+	}
+	p.stats.found("iischeck", "cve-2026-142748", len(vulnLines), time.Since(start), nil)
+
+	if p.sum.iisVuln > 0 {
+		fmt.Printf("%s[!!]%s %d host(s) vulnerable to NemesIIS (CVE-2026-142748) -> %s\n",
+			red, reset, p.sum.iisVuln, p.path("iis_nemesiis.txt"))
+		for _, l := range vulnLines[:min(len(vulnLines), 10)] {
+			fmt.Printf("     %s\n", l)
+		}
+	} else {
+		ok("No NemesIIS vulnerability found (%d IIS host(s) checked)", probed)
+	}
 }
 
 // ---------------------------------------------------------------------
