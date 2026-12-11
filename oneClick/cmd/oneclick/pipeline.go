@@ -78,8 +78,6 @@ type pipeline struct {
 type summary struct {
 	vhosts, vhost403, origins        int
 	takeovers, dangling              int
-	iisVuln                          int
-	vulnFindings                     int
 	forbidden, forbiddenGeneric      int
 	jsFiles, jsNewSubs               int
 	urls                             int

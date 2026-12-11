@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -90,7 +92,27 @@ func TestPipelineEndToEnd(t *testing.T) {
 	}
 	t.Cleanup(func() { registrationLookup = old })
 
+	// CVE-check requests per host: the Drupal installer probe (one per
+	// service) and the NemesIIS probe paths.
+	var cveMu sync.Mutex
+	cveReqs := map[string]int{}
+	cveCount := func() map[string]int {
+		cveMu.Lock()
+		defer cveMu.Unlock()
+		return maps.Clone(cveReqs)
+	}
 	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, _ := net.SplitHostPort(r.Host)
+		switch {
+		case r.URL.Path == "/core/install.php":
+			cveMu.Lock()
+			cveReqs[host+" drupal"]++
+			cveMu.Unlock()
+		case strings.HasPrefix(r.RequestURI, "/(X(A))/"):
+			cveMu.Lock()
+			cveReqs[host+" nemesiis"]++
+			cveMu.Unlock()
+		}
 		if strings.HasSuffix(r.URL.Path, ".js") {
 			w.Header().Set("Content-Type", "application/javascript")
 			fmt.Fprint(w, "console.log(1)")
@@ -206,6 +228,22 @@ done < "$in"; printf ']'; } > "$out"
 	if c := st.Completed; !c.Subdomains || !c.URLEnum || !c.Secrets || c.Followups < 1 {
 		t.Errorf("completed = %+v", c)
 	}
+	// Every live service went through both CVE checks once, the late host
+	// (found in a follow-up round) included.
+	cveBefore := cveCount()
+	for _, h := range []string{"app", "www", "late"} {
+		if n := cveBefore[h+".example.test drupal"]; n != 1 {
+			t.Errorf("%s: %d Drupal installer request(s), want 1 (%v)", h, n, cveBefore)
+		}
+		if n := cveBefore[h+".example.test nemesiis"]; n != 1+len(nemWinSxS) {
+			t.Errorf("%s: %d NemesIIS request(s), want %d", h, n, 1+len(nemWinSxS))
+		}
+	}
+	for _, name := range []string{"iis_nemesiis.txt", "vuln_findings.txt", "vuln_unverified.txt"} {
+		if data, err := os.ReadFile(filepath.Join(out, name)); err != nil || len(data) != 0 {
+			t.Errorf("%s: %q, %v (want an empty file: the stand-in site runs none of the products)", name, data, err)
+		}
+	}
 	callsBefore := read0(calls)
 	if got := strings.Count(callsBefore, "subenum"); got != 1 {
 		t.Errorf("subenum ran %d time(s)", got)
@@ -218,6 +256,9 @@ done < "$in"; printf ']'; } > "$out"
 	}
 	if after := read0(calls); after != callsBefore {
 		t.Errorf("a resumed, finished run started tools again:\nbefore:\n%s\nafter:\n%s", callsBefore, after)
+	}
+	if again := cveCount(); !maps.Equal(again, cveBefore) {
+		t.Errorf("a resumed run sent the CVE checks again:\nbefore %v\nafter  %v", cveBefore, again)
 	}
 	if again := read("subdomains.txt"); again != subs {
 		t.Errorf("subdomains.txt changed on resume:\n%s\nvs\n%s", subs, again)

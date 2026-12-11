@@ -487,8 +487,9 @@ func (p *pipeline) summaryRows() []summaryRow {
 		{"notable open ports", count("ports.txt"), "ports.txt", false},
 		{"live web services", len(p.probes), "live_hosts.txt", true},
 		{"TAKEOVER leads", s.takeovers, "takeovers.txt", true},
-		{"NemesIIS (CVE-2026-142748)", s.iisVuln, "iis_nemesiis.txt", true},
-		{"CVE product findings", s.vulnFindings, "vuln_findings.txt", true},
+		{"NemesIIS (CVE-2026-142748)", count("iis_nemesiis.txt"), "iis_nemesiis.txt", true},
+		{"vulnerable product versions", count("vuln_findings.txt"), "vuln_findings.txt", true},
+		{"  version not confirmed", count("vuln_unverified.txt"), "vuln_unverified.txt", false},
 		{"dangling CNAMEs", s.dangling, "dangling_cnames.txt", false},
 		{"origin IPs (CDN bypass)", s.origins, "origin_ips.txt", true},
 		{"403 (distinct)", s.forbidden, "403.txt", false},
@@ -559,8 +560,8 @@ func (p *pipeline) findings() []report.Finding {
 		}
 	}
 	add("high", "takeover", "takeovers.txt", 50)
-	add("high", "iis-rce", "iis_nemesiis.txt", 50)
-	add("high", "cve-product", "vuln_findings.txt", 50)
+	add("critical", "NemesIIS RCE", "iis_nemesiis.txt", 50)
+	add("high", "vulnerable version", "vuln_findings.txt", 50)
 	for _, s := range p.sum.js.Secrets {
 		if s.Verified == "valid" {
 			where := ""
@@ -619,6 +620,7 @@ func (p *pipeline) findings() []report.Finding {
 			out = append(out, report.Finding{Severity: sev, Kind: "API surface", Target: firstField(l, 1), Detail: l})
 		}
 	}
+	add("low", "version not confirmed", "vuln_unverified.txt", 30)
 	add("low", "vhost without DNS", "vhost_subdomains.txt", 30)
 	add("low", "sensitive file", "sensitive_files.txt", 30)
 	if p.sum.unprocessed > 0 {
@@ -643,6 +645,9 @@ func (p *pipeline) sections() []report.Section {
 	const show = 200
 	var out []report.Section
 	for _, s := range []struct{ title, file string }{
+		{"NemesIIS (CVE-2026-142748), confirmed", "iis_nemesiis.txt"},
+		{"Vulnerable product versions", "vuln_findings.txt"},
+		{"Products whose version could not be confirmed", "vuln_unverified.txt"},
 		{"Takeover leads", "takeovers.txt"},
 		{"Dangling CNAMEs", "dangling_cnames.txt"},
 		{"Origin servers behind a CDN", "origin_ips.txt"},
@@ -704,6 +709,7 @@ func (p *pipeline) inventory() []report.Host {
 		"admin.txt": "admin", "dev.txt": "dev", "api.txt": "api",
 		"vhost_subdomains.txt": "vhost", "origin_ips.txt": "origin", "403.txt": "403",
 		"takeovers.txt": "takeover", "dangling_cnames.txt": "dangling-cname",
+		"iis_nemesiis.txt": "nemesiis", "vuln_findings.txt": "vulnerable-version",
 	} {
 		lines, _ := readLines(p.path(file))
 		for _, l := range lines {

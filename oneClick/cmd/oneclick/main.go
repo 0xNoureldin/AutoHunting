@@ -807,6 +807,7 @@ While it runs:
 What to open first:
   report.html                Everything on one page: findings by priority, hosts, secrets
   SUMMARY.txt                The numbers, with the file behind each
+  iis_nemesiis.txt, vuln_findings.txt, vuln_unverified.txt (CVE checks),
   takeovers.txt, origin_ips.txt, secrets.json, cloud_buckets_checked.txt, npm_unclaimed.txt,
   api_docs.txt, 403.txt, admin.txt, dev.txt, api.txt, sensitive_files.txt, gf/
   inventory.json / .jsonl    One record per host (IPs, CNAMEs, ports, services, tags)

@@ -346,81 +346,218 @@ func isCloudPTR(name string) bool {
 // ---------------------------------------------------------------------
 
 func (p *pipeline) stageIISCheck() {
-	p.stage("iischeck", "NemesIIS check (CVE-2026-142748 pre-auth RCE on IIS + ASP.NET Framework)")
-	start := time.Now()
-	probes := p.sortedProbes()
-	if len(probes) == 0 {
-		logf("No live hosts to check")
+	p.stage("iischeck", "NemesIIS check (CVE-2026-142748: pre-auth RCE in ASP.NET on IIS)")
+	p.iisCheck(true)
+}
+
+// iisCheck runs the NemesIIS check on every IIS / ASP.NET service it has
+// not checked yet. The stage runs it and so do the later host rounds, so a
+// service found late is checked too. A service counts as checked only once
+// every request was answered (state/iischeck_done.txt): -resume does not
+// send the requests again, and a service that did not answer is retried.
+func (p *pipeline) iisCheck(verbose bool) {
+	if p.st.wasSkipped("iischeck") {
+		if verbose {
+			ok("The NemesIIS check was skipped earlier in this run: not running it again")
+		}
 		return
 	}
-
-	timeout := 15 * time.Second
-	results := checkNemesIIS(p.sctx(), probes, p.cfg.Concurrency, timeout)
-
-	var vulnLines []string
-	for _, r := range results {
-		if r.Vuln {
-			line := r.URL
-			if r.Host != "" {
-				line += "  [hostname:" + r.Host + "]"
-			}
-			vulnLines = append(vulnLines, line)
+	start := time.Now()
+	donePath, outPath := p.statePath("iischeck_done.txt"), p.path("iis_nemesiis.txt")
+	done := readSet(donePath)
+	var todo []probeResult
+	for _, pr := range p.sortedProbes() {
+		if _, seen := done[pr.URL]; !seen && nemIsIIS(pr) {
+			todo = append(todo, pr)
 		}
 	}
-	_ = writeLines(p.path("iis_nemesiis.txt"), vulnLines)
-	p.sum.iisVuln = len(vulnLines)
-
-	probed := 0
-	for range results {
-		probed++
+	if len(todo) == 0 {
+		if verbose {
+			ok("No IIS / ASP.NET service left to check (%d confirmed vulnerable) -> %s", countNonEmptyLines(outPath), outPath)
+		}
+		return
 	}
-	p.stats.found("iischeck", "cve-2026-142748", len(vulnLines), time.Since(start), nil)
-
-	if p.sum.iisVuln > 0 {
-		fmt.Printf("%s[!!]%s %d host(s) vulnerable to NemesIIS (CVE-2026-142748) -> %s\n",
-			red, reset, p.sum.iisVuln, p.path("iis_nemesiis.txt"))
-		for _, l := range vulnLines[:min(len(vulnLines), 10)] {
+	if verbose {
+		logf("checking %d service(s) that show IIS / ASP.NET or hide their Server header", len(todo))
+	}
+	results := checkNemesIIS(p.sctx(), todo, p.cfg.Concurrency, 15*time.Second)
+	var hits, checked []string
+	retry := 0
+	for _, r := range results {
+		switch {
+		case r.Vuln:
+			hits = append(hits, r.line())
+			checked = append(checked, r.URL)
+		case r.Complete:
+			checked = append(checked, r.URL)
+		default:
+			retry++
+		}
+	}
+	total, err := mergeServiceLines(outPath, checked, hits)
+	if err != nil {
+		warn("Could not write %s: %v", outPath, err)
+	} else {
+		p.markChecked(donePath, checked)
+	}
+	p.stats.found("iischeck", "cve-2026-142748", total, time.Since(start), err)
+	switch {
+	case len(hits) > 0:
+		fmt.Printf("%s[!!]%s %d service(s) vulnerable to NemesIIS (CVE-2026-142748) -> %s\n", red, reset, len(hits), outPath)
+		for _, l := range hits[:min(len(hits), 10)] {
 			fmt.Printf("     %s\n", l)
 		}
-	} else {
-		ok("No NemesIIS vulnerability found (%d IIS host(s) checked)", probed)
+	case verbose:
+		ok("No service vulnerable to NemesIIS (%d checked)", len(checked))
+	case len(checked) > 0:
+		logf("NemesIIS check on %d new service(s): none vulnerable", len(checked))
+	}
+	p.reportUnchecked("NemesIIS", "iischeck", retry)
+}
+
+// reportUnchecked says what happens to services a check could not finish.
+func (p *pipeline) reportUnchecked(check, key string, n int) {
+	switch {
+	case n == 0:
+	case p.st.wasSkipped(key):
+		logf("%s: %d service(s) not checked (skipped)", check, n)
+	default:
+		warn("%s: %d service(s) did not answer every request: a later host round or -resume checks them again", check, n)
 	}
 }
 
+// markChecked adds keys to a check's done-set state file.
+func (p *pipeline) markChecked(path string, keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	prev, _ := readLines(path)
+	if err := writeLines(path, uniqueSorted(append(prev, keys...))); err != nil {
+		warn("Could not save resume state: %v", err)
+	}
+}
+
+// mergeServiceLines rewrites a result file whose lines start with a URL:
+// the lines of the services in replace (their URL is the service URL or a
+// page under it) give way to lines, every other line stays. A service not
+// in replace only gains lines. It returns the number of lines.
+func mergeServiceLines(path string, replace, lines []string) (int, error) {
+	have, err := readLines(path)
+	if err != nil && !os.IsNotExist(err) {
+		return 0, err
+	}
+	gone := make(map[string]struct{}, len(replace))
+	for _, s := range replace {
+		gone[strings.TrimRight(s, "/")] = struct{}{}
+	}
+	ofService := func(l string) bool {
+		f := strings.Fields(l)
+		if len(f) == 0 {
+			return false
+		}
+		u, err := url.Parse(f[0])
+		if err != nil || u.Host == "" {
+			return false
+		}
+		_, ok := gone[u.Scheme+"://"+u.Host]
+		return ok
+	}
+	var keep []string
+	for _, l := range have {
+		if strings.TrimSpace(l) != "" && !ofService(l) {
+			keep = append(keep, l)
+		}
+	}
+	out := uniqueSorted(append(keep, lines...))
+	return len(out), writeLines(path, out)
+}
+
 // ---------------------------------------------------------------------
-// CVE product checks (Drupal, GeoServer, WordPress, Roundcube, SharePoint, HFS)
+// CVE checks (Drupal, GeoServer, WordPress, Roundcube, SharePoint, HFS)
 // ---------------------------------------------------------------------
 
 func (p *pipeline) stageVulnChecks() {
-	p.stage("vulnchecks", "CVE checks – Drupal, GeoServer, WordPress, Roundcube, SharePoint, Rejetto HFS")
-	start := time.Now()
-	probes := p.sortedProbes()
-	if len(probes) == 0 {
-		logf("No live hosts to check")
+	p.stage("vulnchecks", "CVE checks: Drupal, GeoServer, WordPress, Roundcube, SharePoint, Rejetto HFS")
+	p.vulnCheck(true)
+}
+
+// vulnCheck runs the product CVE checks on every live service it has not
+// checked yet; like iisCheck it runs again after the later host rounds and
+// remembers finished services (state/vulncheck_done.txt).
+func (p *pipeline) vulnCheck(verbose bool) {
+	if p.st.wasSkipped("vulnchecks") {
+		if verbose {
+			ok("The CVE checks were skipped earlier in this run: not running them again")
+		}
 		return
 	}
-
-	timeout := 15 * time.Second
-	findings := checkAllVulns(p.sctx(), probes, p.cfg.Concurrency, timeout)
-
-	var lines []string
-	for _, f := range findings {
-		lines = append(lines, f.line())
-	}
-	_ = writeLines(p.path("vuln_findings.txt"), lines)
-	p.sum.vulnFindings = len(findings)
-
-	p.stats.found("vulnchecks", "cve-products", len(findings), time.Since(start), nil)
-
-	if len(findings) > 0 {
-		fmt.Printf("%s[!!]%s %d CVE product finding(s) -> %s\n",
-			red, reset, len(findings), p.path("vuln_findings.txt"))
-		for _, f := range findings[:min(len(findings), 10)] {
-			fmt.Printf("     %s\n", f.line())
+	start := time.Now()
+	donePath := p.statePath("vulncheck_done.txt")
+	vulnPath, unvPath := p.path("vuln_findings.txt"), p.path("vuln_unverified.txt")
+	done := readSet(donePath)
+	var todo []probeResult
+	for _, pr := range p.sortedProbes() {
+		if _, seen := done[pr.URL]; !seen {
+			todo = append(todo, pr)
 		}
-	} else {
-		ok("No CVE product findings (%d host(s) checked for 6 products)", len(probes))
 	}
+	if len(todo) == 0 {
+		if verbose {
+			ok("No service left to check (%d vulnerable, %d unverified) -> %s", countNonEmptyLines(vulnPath), countNonEmptyLines(unvPath), vulnPath)
+		}
+		return
+	}
+	if verbose {
+		logf("checking %d service(s); a verdict needs the version the server itself discloses", len(todo))
+	}
+	results := checkProducts(p.sctx(), todo, p.cfg.Concurrency, 15*time.Second)
+	var vuln, unverified, checked []string
+	fixed, retry := 0, 0
+	for _, r := range results {
+		for _, f := range r.Findings {
+			switch f.Verdict {
+			case vcVulnerable:
+				vuln = append(vuln, f.line())
+			case vcUnverified:
+				unverified = append(unverified, f.line())
+			default:
+				fixed++
+			}
+		}
+		if r.Complete {
+			checked = append(checked, r.URL)
+		} else {
+			retry++
+		}
+	}
+	nVuln, err := mergeServiceLines(vulnPath, checked, vuln)
+	nUnv, err2 := mergeServiceLines(unvPath, checked, unverified)
+	err = errors.Join(err, err2)
+	if err != nil {
+		warn("Could not write the CVE check results: %v", err)
+	} else {
+		p.markChecked(donePath, checked)
+	}
+	p.stats.found("vulnchecks", "cve-vulnerable", nVuln, time.Since(start), err)
+	p.stats.found("vulnchecks", "cve-unverified", nUnv, time.Since(start), err)
+	if len(vuln) > 0 {
+		fmt.Printf("%s[!!]%s %d vulnerable product version(s) -> %s\n", red, reset, len(vuln), vulnPath)
+		for _, l := range vuln[:min(len(vuln), 10)] {
+			fmt.Printf("     %s\n", l)
+		}
+	}
+	if len(unverified) > 0 {
+		warn("%d product(s) found whose version could not be confirmed: check them by hand -> %s", len(unverified), unvPath)
+	}
+	switch {
+	case verbose && len(vuln) == 0:
+		ok("No vulnerable product version (%d service(s) checked, %d product(s) found already fixed)", len(checked), fixed)
+	case verbose:
+		logf("%d product(s) found already fixed", fixed)
+	case len(vuln)+len(unverified) == 0 && len(checked) > 0:
+		logf("CVE checks on %d new service(s): nothing vulnerable", len(checked))
+	}
+	p.reportUnchecked("CVE checks", "vulnchecks", retry)
 }
 
 // ---------------------------------------------------------------------
@@ -559,6 +696,7 @@ func (p *pipeline) stageVhost() {
 	if len(names) > 0 {
 		newHosts, newLive := p.hostRound(false)
 		logf("probed the new vhosts: %d host(s), %d live service(s)", newHosts, newLive)
+		p.recheckNewServices()
 	}
 	if okRC(rc) && !p.interrupted() {
 		p.done(func(c *completedPhases) { c.Vhost = true })
@@ -1204,10 +1342,22 @@ func (p *pipeline) stageFollowups() {
 	default:
 		ok("%d follow-up round(s): the host list is stable (%d URL(s) now)", rounds, p.sum.urls)
 	}
-	// Later rounds may have added hosts: refresh the takeover check.
+	// Later rounds may have added hosts: refresh the takeover check and
+	// run the CVE checks on the new services.
 	if rounds > 0 {
 		p.takeoverCheck(false)
+		p.recheckNewServices()
 	}
+}
+
+// recheckNewServices runs the NemesIIS and product CVE checks on services
+// found after their stages ran (vhosts, follow-up rounds).
+func (p *pipeline) recheckNewServices() {
+	if p.stopping() {
+		return // the stage was skipped: -resume checks them in their own stages
+	}
+	p.iisCheck(false)
+	p.vulnCheck(false)
 }
 
 // ---------------------------------------------------------------------
