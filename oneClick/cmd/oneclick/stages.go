@@ -32,7 +32,6 @@ func (p *pipeline) run() int {
 		p.stageRanges,
 		func() { p.hostRound(true); p.reportHostRound() },
 		p.stageTakeover,
-		p.stageIISCheck,
 		p.stageVulnChecks,
 		p.stageVhost,
 		p.stageAPIDiscovery,
@@ -62,7 +61,7 @@ func (p *pipeline) run() int {
 }
 
 // pipelineStages is the number of stage banners a run prints.
-const pipelineStages = 17
+const pipelineStages = 16
 
 // ---------------------------------------------------------------------
 // 1. Subdomain enumeration (SubEnum)
@@ -345,20 +344,15 @@ func isCloudPTR(name string) bool {
 // NemesIIS check (CVE-2026-142748)
 // ---------------------------------------------------------------------
 
-func (p *pipeline) stageIISCheck() {
-	p.stage("iischeck", "NemesIIS check (CVE-2026-142748: pre-auth RCE in ASP.NET on IIS)")
-	p.iisCheck(true)
-}
-
 // iisCheck runs the NemesIIS check on every IIS / ASP.NET service it has
 // not checked yet. The stage runs it and so do the later host rounds, so a
 // service found late is checked too. A service counts as checked only once
 // every request was answered (state/iischeck_done.txt): -resume does not
 // send the requests again, and a service that did not answer is retried.
 func (p *pipeline) iisCheck(verbose bool) {
-	if p.st.wasSkipped("iischeck") {
+	if p.st.wasSkipped("vulnchecks") {
 		if verbose {
-			ok("The NemesIIS check was skipped earlier in this run: not running it again")
+			ok("The vulnerability checks were skipped earlier in this run: not running NemesIIS again")
 		}
 		return
 	}
@@ -473,11 +467,12 @@ func mergeServiceLines(path string, replace, lines []string) (int, error) {
 }
 
 // ---------------------------------------------------------------------
-// CVE checks (Drupal, GeoServer, WordPress, Roundcube, SharePoint, HFS)
+// Vulnerability checks: NemesIIS + CVE product checks
 // ---------------------------------------------------------------------
 
 func (p *pipeline) stageVulnChecks() {
-	p.stage("vulnchecks", "CVE checks: Drupal, GeoServer, WordPress, Roundcube, SharePoint, Rejetto HFS")
+	p.stage("vulnchecks", "Vulnerability checks: NemesIIS (CVE-2026-142748), Drupal, GeoServer, WordPress, Roundcube, SharePoint, Rejetto HFS")
+	p.iisCheck(true)
 	p.vulnCheck(true)
 }
 

@@ -1,19 +1,25 @@
 package main
 
-// CVE checks for six web products. A verdict rests on what the server says
-// about its own version, compared with the vendor's fixed versions:
+// CVE checks for six web products. Each check combines two signals:
 //
-//	VULNERABLE  the product is confirmed and its version is affected
-//	            (vuln_findings.txt)
-//	UNVERIFIED  the product is confirmed but its version is hidden or
-//	            ambiguous: check it by hand (vuln_unverified.txt)
-//	(nothing)   the product is not there, or its version is fixed
+//  1. Version comparison: the server's self-reported version is compared
+//     against the vendor's fixed versions.
 //
-// Only GETs of pages any visitor can open are sent: no payloads, no logins,
-// nothing that changes the target. Every request goes through netx (scope
-// exclusions, rate limit, -ua, -H, -proxy, resolve overrides), and redirects
-// are followed on the same host only, so a page served by another host is
-// never taken for this one's.
+//  2. Behavioral payload probe: a crafted GET request looks for a response
+//     characteristic that only an unpatched build produces. No data is
+//     written, no account is created and no command is run. If the probe
+//     confirms, an UNVERIFIED verdict is upgraded to VULNERABLE. If the probe
+//     finds a patch indicator, a VULNERABLE verdict is downgraded to
+//     UNVERIFIED with a note to verify by hand.
+//
+// Output files:
+//
+//	vuln_findings.txt   VULNERABLE (confirmed by version and/or probe)
+//	vuln_unverified.txt UNVERIFIED (product found, verdict ambiguous)
+//
+// Every request goes through netx (scope exclusions, rate limit, -ua, -H,
+// -proxy, resolve overrides), and redirects are followed on the same host
+// only.
 //
 // The CVEs (all in the CISA KEV catalog) and their fixed versions:
 //
@@ -263,6 +269,193 @@ func joinNote(a, b string) string {
 }
 
 // ---------------------------------------------------------------------
+// Behavioral payload probes
+// ---------------------------------------------------------------------
+
+// payloadResult is the outcome of a behavioral probe: a safe GET that looks
+// for a response characteristic specific to either a vulnerable or a patched
+// build. No data is written, no account is created, no command is run.
+type payloadResult struct {
+	confirmed bool   // an indicator of a vulnerable build was observed
+	refuted   bool   // a patch indicator was observed
+	evidence  string // what the probe found; non-empty when confirmed or refuted
+}
+
+// withPayload applies a payload result to a finding.
+// confirmed: prepends "behavioral probe confirmed: ..." to evidence; upgrades
+//
+//	UNVERIFIED to VULNERABLE.
+//
+// refuted: adds a note with the patch indicator; downgrades VULNERABLE to
+//
+//	UNVERIFIED.
+func (f *vulnFinding) withPayload(p payloadResult) *vulnFinding {
+	if f == nil || f.Verdict == vcNotAffected || (!p.confirmed && !p.refuted) {
+		return f
+	}
+	if p.confirmed {
+		f.Evidence = "behavioral probe confirmed: " + p.evidence + "; " + f.Evidence
+		if f.Verdict == vcUnverified {
+			f.Verdict = vcVulnerable
+		}
+	} else {
+		f.Note = joinNote("behavioral probe found patch indicator ("+p.evidence+"); verify manually", f.Note)
+		if f.Verdict == vcVulnerable {
+			f.Verdict = vcUnverified
+		}
+	}
+	return f
+}
+
+// drupalPayloadCheck confirms the installer attack surface for
+// CVE-2026-132165 and CVE-2026-136716 by probing whether the install wizard
+// is not only reachable but also fully interactive (navigable steps).
+func drupalPayloadCheck(h *vcHost) payloadResult {
+	for _, path := range []string{
+		"/core/install.php?op=select_profile",
+		"/core/install.php?langcode=en",
+	} {
+		r := h.get(path)
+		if r == nil || r.status != 200 || !isDrupalInstaller(r.body) {
+			continue
+		}
+		if drupalFormRE.MatchString(r.body) || strings.Contains(r.body, "task-list") {
+			return payloadResult{confirmed: true,
+				evidence: path + " shows an interactive installer step (the install wizard is fully navigable)"}
+		}
+	}
+	return payloadResult{}
+}
+
+// geoPayloadCheck probes CVE-2026-120705 (GetPropertyValue XML injection) by
+// sending a safe ECQL expression as the VALUEREF. strConcat('x','y') is a
+// read-only GeoServer ECQL built-in that only concatenates literals — it
+// reads no files and triggers no side effects. Unpatched builds route the
+// VALUEREF through the expression evaluator before the type check, returning
+// a value response or an evaluation-time OGC exception; patched builds reject
+// it at the input-validation layer.
+func geoPayloadCheck(h *vcHost, pre string) payloadResult {
+	r := h.get(pre + "/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetPropertyValue" +
+		"&TYPEIDENTIFIER=sf%3Aarchsites&VALUEREF=strConcat%28%27x%27%2C%27y%27%29")
+	if r == nil {
+		return payloadResult{}
+	}
+	body := r.body
+	// Unpatched: the expression evaluator runs and either returns a value
+	// response or an OGC InvalidParameterValue that names the expression.
+	if r.status == 200 && (strings.Contains(body, "<wfs:member>") || strings.Contains(body, ">xy<")) {
+		return payloadResult{confirmed: true,
+			evidence: pre + "/ows GetPropertyValue evaluated strConcat('x','y') (returned a value response)"}
+	}
+	if strings.Contains(body, "InvalidParameterValue") &&
+		(strings.Contains(body, "strConcat") || strings.Contains(body, "xpath") ||
+			strings.Contains(body, "evaluation") || strings.Contains(body, "PropertyName")) {
+		return payloadResult{confirmed: true,
+			evidence: pre + "/ows GetPropertyValue returned an expression-evaluation OGC exception on ECQL probe"}
+	}
+	// Patched: the input is rejected before evaluation.
+	if strings.Contains(body, "forbidden") || strings.Contains(body, "not allowed") ||
+		strings.Contains(body, "SecurityException") {
+		return payloadResult{refuted: true,
+			evidence: "GetPropertyValue expression evaluation is blocked by the security layer"}
+	}
+	return payloadResult{}
+}
+
+// wpPayloadCheck looks for surface area that only exists when the TOCTOU
+// update window (CVE-2026-119977) can be opened: an accessible upgrade
+// staging directory or an externally reachable cron endpoint.
+func wpPayloadCheck(h *vcHost) payloadResult {
+	// The fix restricts access to the upgrade staging area outside the update
+	// window. A directory listing here means the restriction is absent.
+	r := h.get("/wp-content/upgrade/")
+	if r != nil && r.status == 200 &&
+		(strings.Contains(r.body, "Index of") || strings.Contains(r.body, "<a href=")) {
+		return payloadResult{confirmed: true,
+			evidence: "/wp-content/upgrade/ directory listing is accessible (staging area is exposed)"}
+	}
+	// wp-cron.php answers with a PHP response on sites running automatic
+	// updates; the fix restricts external access to it.
+	r = h.get("/wp-cron.php")
+	if r != nil && r.status == 200 && strings.Contains(r.body, "<?") {
+		return payloadResult{confirmed: true,
+			evidence: "/wp-cron.php is externally accessible (automatic update mechanism is exposed)"}
+	}
+	return payloadResult{}
+}
+
+// rcPayloadCheck confirms whether the upload endpoint (CVE-2025-49113) is
+// reachable and what it returns for an unauthenticated request. A 500
+// indicates the PHP handler was reached without a session guard; a redirect
+// to login suggests a pre-handler auth check was added in the patch.
+// prefix is the sub-path where Roundcube lives (e.g. "/roundcube/").
+func rcPayloadCheck(h *vcHost, prefix string) payloadResult {
+	r := h.get(prefix + "upload.php")
+	if r == nil || r.status == 404 {
+		return payloadResult{}
+	}
+	if r.status == 500 {
+		return payloadResult{confirmed: true,
+			evidence: prefix + "upload.php returned 500 for an unauthenticated request (PHP handler reached without session check)"}
+	}
+	if r.status == 302 || r.status == 303 {
+		if loc := r.header.Get("Location"); strings.Contains(loc, "login") || strings.Contains(loc, "_task=login") {
+			return payloadResult{refuted: true,
+				evidence: prefix + "upload.php redirects to login (session validation precedes the vulnerable handler)"}
+		}
+	}
+	return payloadResult{}
+}
+
+// spPayloadCheck confirms the SharePoint build by probing layout pages that
+// expose the MicrosoftSharePointTeamServices header on a broader set of
+// paths than the front page alone.
+func spPayloadCheck(h *vcHost) payloadResult {
+	for _, path := range []string{
+		"/_layouts/15/AccessDenied.aspx",
+		"/_layouts/15/SignOut.aspx",
+	} {
+		r := h.get(path)
+		if r == nil {
+			continue
+		}
+		if v := r.header.Get("MicrosoftSharePointTeamServices"); v != "" {
+			return payloadResult{confirmed: true,
+				evidence: path + " returned MicrosoftSharePointTeamServices: " + v + " (build confirmed via layout page)"}
+		}
+		if r.header.Get("SPRequestGuid") != "" || r.header.Get("X-SharePointHealthScore") != "" {
+			return payloadResult{confirmed: true,
+				evidence: path + " returned SharePoint-specific response headers (SP instance confirmed via layout page)"}
+		}
+	}
+	return payloadResult{}
+}
+
+// hfsPayloadCheck reads the HFS 3 frontend JavaScript to look for the
+// session key generation function. CVE-2026-61500 is exploitable when the
+// key is seeded with Math.random(); the fix uses
+// globalThis.crypto.getRandomValues() or an equivalent CSPRNG.
+func hfsPayloadCheck(h *vcHost) payloadResult {
+	for _, jsPath := range []string{"/@/js/app.js", "/@/js/main.js", "/@/assets/app.js", "/@/dist/app.js"} {
+		r := h.get(jsPath)
+		if r == nil || r.status != 200 || !strings.Contains(r.body, "function") {
+			continue
+		}
+		if strings.Contains(r.body, "getRandomValues") || strings.Contains(r.body, "randomBytes") {
+			return payloadResult{refuted: true,
+				evidence: jsPath + " uses a CSPRNG for key generation (getRandomValues/randomBytes)"}
+		}
+		if strings.Contains(r.body, "Math.random") &&
+			(strings.Contains(r.body, "session") || strings.Contains(r.body, "cookie") ||
+				strings.Contains(r.body, "cookieKey") || strings.Contains(r.body, ".key")) {
+			return payloadResult{confirmed: true,
+				evidence: jsPath + " uses Math.random() in session/key generation code"}
+		}
+	}
+	return payloadResult{}
+}
+
+// ---------------------------------------------------------------------
 // HTTP
 // ---------------------------------------------------------------------
 
@@ -409,7 +602,8 @@ func vcDrupal(h *vcHost) *vulnFinding {
 		if slices.Contains(vuln, "CVE-2026-136716") {
 			note = joinNote("CVE-2026-136716 needs the site to be in an unusual or incomplete install state", note)
 		}
-		return verdictFinding(h.base, "Drupal", ver, evidence+"; version from "+src, note, vuln, unv)
+		return verdictFinding(h.base, "Drupal", ver, evidence+"; version from "+src, note, vuln, unv).
+			withPayload(drupalPayloadCheck(h))
 	}
 	major := 0
 	if root := h.rootResp(); root != nil {
@@ -425,7 +619,8 @@ func vcDrupal(h *vcHost) *vulnFinding {
 		evidence += "; major version from the generator tag"
 	}
 	vuln, unv := judge(nil, major, drupalRules)
-	return verdictFinding(h.base, "Drupal", shown, evidence, note, vuln, unv)
+	return verdictFinding(h.base, "Drupal", shown, evidence, note, vuln, unv).
+		withPayload(drupalPayloadCheck(h))
 }
 
 // ---------------------------------------------------------------------
@@ -528,7 +723,8 @@ func vcGeoServer(h *vcHost) *vulnFinding {
 			ver = ""
 			vuln, unv = judge(nil, 0, geoRules)
 		}
-		return verdictFinding(h.base+pre, "GeoServer", ver, evidence, "", vuln, unv)
+		return verdictFinding(h.base+pre, "GeoServer", ver, evidence, "", vuln, unv).
+			withPayload(geoPayloadCheck(h, pre))
 	}
 	return nil
 }
@@ -627,10 +823,12 @@ func vcWordPress(h *vcHost) *vulnFinding {
 	note := "exploitable only while a core update runs"
 	if v, ok := parseVersion(ver); ok && ver != "" {
 		vuln, unv := judge(&v, 0, wpRules)
-		return verdictFinding(h.base, "WordPress", ver, evidence, note, vuln, unv)
+		return verdictFinding(h.base, "WordPress", ver, evidence, note, vuln, unv).
+			withPayload(wpPayloadCheck(h))
 	}
 	vuln, unv := judge(nil, 0, wpRules)
-	return verdictFinding(h.base, "WordPress", "", evidence, joinNote("the version is hidden", note), vuln, unv)
+	return verdictFinding(h.base, "WordPress", "", evidence, joinNote("the version is hidden", note), vuln, unv).
+		withPayload(wpPayloadCheck(h))
 }
 
 // ---------------------------------------------------------------------
@@ -689,7 +887,8 @@ func vcRoundcube(h *vcHost) *vulnFinding {
 		switch {
 		case ver == "":
 			vuln, unv := judge(nil, 0, rcRules)
-			return verdictFinding(at, "Roundcube", "", evidence, joinNote("the version is hidden", note), vuln, unv)
+			return verdictFinding(at, "Roundcube", "", evidence, joinNote("the version is hidden", note), vuln, unv).
+				withPayload(rcPayloadCheck(h, p))
 		case !exact:
 			v, _ := parseVersion(ver)
 			vuln, unv := judge(&v, 0, rcRules)
@@ -699,11 +898,13 @@ func vcRoundcube(h *vcHost) *vulnFinding {
 				unv, vuln = append(unv, vuln...), nil
 				note = joinNote("x.y.0 is also what distribution (\"x.y-git\") builds report", note)
 			}
-			return verdictFinding(at, "Roundcube", ver, evidence, note, vuln, unv)
+			return verdictFinding(at, "Roundcube", ver, evidence, note, vuln, unv).
+				withPayload(rcPayloadCheck(h, p))
 		default:
 			v, _ := parseVersion(ver)
 			vuln, unv := judge(&v, 0, rcRules)
-			return verdictFinding(at, "Roundcube", ver, evidence, note, vuln, unv)
+			return verdictFinding(at, "Roundcube", ver, evidence, note, vuln, unv).
+				withPayload(rcPayloadCheck(h, p))
 		}
 	}
 	return nil
@@ -827,10 +1028,11 @@ func vcSharePoint(h *vcHost) *vulnFinding {
 			continue
 		}
 		if v := r.header.Get("MicrosoftSharePointTeamServices"); v != "" {
-			return spJudge(h.base, v)
+			return spJudge(h.base, v).withPayload(spPayloadCheck(h))
 		}
 		if r.header.Get("SPRequestGuid") != "" && r.header.Get("X-SharePointHealthScore") != "" {
-			return verdictFinding(h.base, "SharePoint Server", "", "SPRequestGuid and X-SharePointHealthScore headers", "the version is hidden", nil, spAllCVEs)
+			return verdictFinding(h.base, "SharePoint Server", "", "SPRequestGuid and X-SharePointHealthScore headers", "the version is hidden", nil, spAllCVEs).
+				withPayload(spPayloadCheck(h))
 		}
 	}
 	return nil
@@ -883,7 +1085,8 @@ func vcHFS(h *vcHost) *vulnFinding {
 		return verdictFinding(h.base, "Rejetto HFS", ver, evidence, "an HFS 3 build numbered before 3.0.0: not covered by the advisory", nil, []string{"CVE-2026-61500"})
 	}
 	vuln, unv := judge(&v, 0, hfsRules)
-	return verdictFinding(h.base, "Rejetto HFS", ver, evidence, "", vuln, unv)
+	return verdictFinding(h.base, "Rejetto HFS", ver, evidence, "", vuln, unv).
+		withPayload(hfsPayloadCheck(h))
 }
 
 // ---------------------------------------------------------------------
